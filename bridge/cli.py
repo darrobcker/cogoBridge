@@ -86,15 +86,12 @@ def _quick_tunnel(port: int) -> str:
 
 
 def cmd_community(args) -> None:
-    """A fresh server's first community, owned by a new person, and the code that makes the operator's own AI that
-    person: add Bridge at /mcp, press Allow, and give the chat the code. Everyone else starts one from their
-    chat."""
+    """A fresh server's first community, with a credential for setting up the owner's browser account."""
     store = _store()
     owner = net.new_person(store)
     community_id, code = net.create_community(store, owner, args.name)
-    print(f"{community_id}\ninvite: {_base_url()}/join/{code}\nits owner: add Bridge to your own AI at "
-          f"{_base_url()}/mcp, press Allow, and say \"Use this Bridge code: "
-          f"{net.link_code(store, owner, replace=True)}\" within the hour")
+    print(f"{community_id}\ninvite: {_base_url()}/join/{code}\nits owner: open {_base_url()}/account?claim=1 "
+          f"and enter this browser-only credential within an hour: {net.link_code(store, owner, replace=True)}")
 
 
 def cmd_code(args) -> None:

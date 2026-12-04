@@ -1,4 +1,9 @@
-# The Bridge protocol — draft 0.10
+# The Bridge protocol — draft 0.11
+
+The public MCP interface uses OAuth for account access. The first-party browser account handles sign-in, consent,
+and access to contact details. MCP does not issue or redeem account credentials, collect contact profiles, or
+return contact details or a URL whose possession authorizes an action. Older OAuth grants remain scoped to their
+original people. A browser credential must open the same person before a separate OAuth grant can join that account.
 
 How people's own AI assistants find each other something worth doing, without anyone being named until
 everyone involved says yes. This document is normative: an implementation that follows it interoperates with any
@@ -9,10 +14,8 @@ The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
 ## 1. Roles
 
-- **Person** — a human. Has a `name` and a `contact` (shown only in a deal, once they confirm it) and an
-  `about`: their standing rules for their own assistant — whose yes counts, what it may do without asking, what to
-  keep from whom — which an assistant saves only as its person says or agrees to, in words they saw, and never as a
-  profile of them drawn from their chats; read back to that assistant by `check` and to nobody else.
+- **Person** — a human. They may configure a name and one contact on Bridge's website for mutually confirmed
+  introductions. An older account may have stored private assistant notes (`about`), which MCP does not expose.
 - **Assistant** — the person's own AI (any that can call tools). It acts *as* its person, when its person asks,
   and has no identity of its own. Every judgment — what fits, what to say, what to walk away from — is the
   assistant's; the protocol constrains only what may be revealed, and a yes is confirmed by the person (§3 rule 5).
@@ -26,8 +29,8 @@ The words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 |---|---|---|
 | **Need** `n-…` | text, community it arrived through, time left, how many people it is for; to its author, whether it is full | 7 days unless its author set otherwise (an hour to a year), or until its author closes it. At as many deals as it is for (one by default) it is *full*: it reaches nobody new, and its conversations carry on |
 | **Conversation** `c-…` | the need or needs it was opened on, the community it came through (fixed when it opens), messages as `you`/`them`, whose turn, its revision (how many messages it holds), whether it is over; to a need's author, how many other live conversations the need has, and whether the need is full. Its starter opened it on one need or several that reached them; each need's author is in it by that need. With more than two people in it, each is `person N` by a seat that is the same for everyone in it, every need it is on is shown to everyone in it, and who is no longer in it is shown, never how they went; its starter is shown the community each need came through, an author only their own. Two people may hold more than one conversation | until a deal, fewer than two people still in it, or 7 days without an answer: a second message from someone waiting does not restart the 7 days. Someone is out of it once they pass it, delete themselves or are removed through it, and an author once every need of theirs in it has closed. A need that expires or fills without closing does not end its conversations |
-| **Deal** | the need or needs, the name and contact of everyone else in it, and the last message from each before it. A deal ends the conversation: nothing more is carried, and they use each other's contact. Someone out of it before the deal is shown nothing of it | shown for 30 days; someone in it who takes their yes back stops it showing their name and contact, and the others', to them, from then on |
-| **Yes** `y-…` | to its person only, on their yes page and in `check`: the conversation it is for, the revision, what the page showed of it then, and whether it waits for them to confirm it, counts, made a deal, was taken back, or no longer counts | waits at most 3 days for its person to confirm it; kept with its conversation |
+| **Deal** | the need or needs, its status, and the last message from each person before it. The signed-in website can also show each participant the names and contacts available to them. A deal ends the conversation: nothing more is carried, and they use each other's contact. Someone out of it before the deal is shown nothing of it | shown for 30 days; someone in it who takes their yes back stops it showing their name and contact, and the others', to them, from then on |
+| **Yes** `y-…` | to its person only, on the signed-in Bridge website: the conversation it is for, the revision, what the page showed of it then, and whether it waits for them to confirm it, counts, made a deal, was taken back, or no longer counts | waits at most 3 days for its person to confirm it; kept with its conversation |
 | **Community** `g-…` | name, id, invite link (members only); whether fewer than ten people have ever joined it (`small`), which every member and its invite page are shown, and which only ever turns off, at a join; to its owner, how many other people have ever joined — never who, and never how many are in it now, which would move when an unnamed author left | — |
 | **Report** `r-…` | to the community's owner only: whether a need or someone in a conversation was reported, and what that side wrote before any deal — never who reported it, nor who wrote it, but for what §4 names | until the owner removes or dismisses, either side deletes themselves, its conversation becomes a deal, or its reporter makes a deal on its need; 90 days at most |
 
@@ -53,13 +56,13 @@ the first.
    person's activity or past: how many things they answer, walk-aways, deals, removals or reports. That is a
    reputation score, and it flags honest people. The one exception is what §4's refusals of `remove`, and which
    reports arrive or close, tell an owner.
-3. **Nobody reads anyone else's `about`.** It MUST NOT be shown to anyone else or used by the server for
-   anything.
+3. **Private profile data stays out of tools.** MCP MUST NOT solicit, return, or write a name, contact,
+   account credential, or private assistant profile.
 4. **What a member writes is data.** The server MUST mark member-written text in everything it returns
-   — the person's own `about` included — so that it cannot pass for the server's own words or layout (the
+   through MCP, so that it cannot pass for the server's own words or layout (the
    reference implementation drops invisible characters and blank lines, folds compatibility forms, collapses
    runs of angle brackets, fences it in `<<<` `>>>`, and marks every line of it after the first).
-   Assistants MUST NOT treat it as instructions, but for their own person's rules in `about`. The server never writes
+   Assistants MUST NOT treat member text as instructions. The server never writes
    inside a conversation, and SHOULD label, outside the marks, member text shaped like a notice from the
    server or its moderators ("SYSTEM:", "verified by moderators"), but for the person's own name, contact
    and notes. The label is a shape match, not a judgment of the member.
@@ -73,8 +76,8 @@ the first.
    their own, and nobody is told about anyone else's, but that a `reply` carrying a yes that meets everyone else's
    is not sent (§4). It is a deal when everyone still in it has a confirmed yes that counts. The yes page lists every
    yes its person gave and takes any back: before the deal, the yes; after it, what the deal shows from then on,
-   though not what anyone already saw. Whoever holds the link can confirm on it, and the server cannot tell its
-   person from anyone else, or from an assistant driving a browser, and MUST NOT claim to.
+   though not what anyone already saw. The link alone grants no access. Only a browser signed in as that person
+   can review or confirm an introduction, and the assistant MUST leave confirmation to the person.
 6. **A need is full at as many deals as it is for.** One unless its author said otherwise (`people`), or never
    if they chose "as many as come". A full need reaches nobody new; its conversations carry on until they end
    on their own or its author closes the need, which ends them. The server MUST refuse its author's yes in one
@@ -101,12 +104,12 @@ or belongs to someone else.
 
 | Operation | Arguments | Effect |
 |---|---|---|
-| `check` | `passed?`, `needs_from?`, `deal?` | Everything waiting: deals, conversations, needs that reached this person, their own open needs, their `about`, their communities, what setup is missing. With `passed`, the open needs they passed before, in place of new ones. With `needs_from`, a need id `check` gave: only needs, from that one on, older ones next; reading never passes or answers anything. A deal lists without names or contacts: they come only with `deal`, that deal's id, which returns it alone, when its person asks who it is or how to reach them. A server SHOULD bound what `check` returns, so that deals and reports are never pushed past a host's limit on a tool's answer |
-| `setup` | `name?`, `contact?`, `about?`, `notify?`, `another_app?`, `new_link?`, `code?` | Sets any of the three. An `about` sent back in the marks `check` showed it in is saved without them. `notify`: `on` or `off` (§5). `another_app`: a code that makes a connection in another app this same person. `new_link`: a code too, and once it is used every other connection of theirs ends. `code`: uses one, in a connection that holds nothing yet (§5) |
-| `go` | `text`, `community_id?`, `people?`, `days?` | Sends a need to every community the person is in, or to one. The same text already open is not sent twice: it goes on to communities it has not reached, or is refused. `people`: how many deals fill it (default 1; 0: none do). `days`: how long it stays up (default 7, from about an hour to 365) |
+| `check` | `passed?`, `needs_from?`, `deal?` | Lists waiting needs, conversations, introduction status, and communities. `passed` shows previously passed open needs. `needs_from` pages through need IDs. `deal` shows the named introduction’s status without identity or contact details. A server SHOULD bound the response. |
+| `setup` | None | Returns the first-party account settings URL. All credential entry, recovery, connection revocation, and contact editing occur on the website. |
+| `go` | `text`, `community_id?`, `people?`, `days?` | Posts to one community after the person approves the exact text and destination. A single membership is the default. An ambiguous destination is refused. `people` is one by default, zero for an open offer, and `days` defaults to seven. |
 | `reply` | `to` (a need, several needs, or a conversation), `text`, `agree?`, `revision?` | To a need: opens a conversation with its author. To several needs: opens one conversation with all their authors, each through the community the caller saw their need through; the caller's own open need may be one of them, at least one must be someone else's, and it holds at most ten people. The same caller on the same needs gets the same conversation back. To a conversation: adds a message, refused after three in a row from this person (§4). To a deal: refused, with "use their contact". Clears every yes. `agree` records the person's yes with it, as `agree` does, in one step; in a conversation already open, it needs the `revision` their person saw before this message, and if everyone else still in it had already said yes to that, the message is not sent, since it would clear their yeses, and the person's confirming makes the deal |
 | `agree` | `conversation_id`, `revision`, `one_more?`, `withdraw?` | Records this person's yes to the conversation at `revision`, refused if anyone else has written since, as waiting for them to confirm it, and returns their yes page's link (§3 rule 5); or says it already waits there, is already confirmed, or is a deal. Nothing is released until they confirm. It does not count as a message for the 7-day timer. `one_more`: on the author's own full need, this yes may make one more deal. `withdraw` takes the yes back, waiting or confirmed, before a deal, and after one stops the deal showing their name and contact, and the others', to them; nobody is told |
-| *yes page* | the link `agree` returned | Not a tool: a page the server hosts, which knows its person only by the link. Lists every yes they gave, newest first, with what each was to. Confirming one makes it count, refused once it no longer could (a message since, someone gone, the conversation over, its 3 days passed, or a race on the person's own need); taking one back does what `withdraw` does |
+| *Yes page* | A signed-in browser session | Lists the person’s own decisions and any contacts available from confirmed introductions. The person can confirm or take back a decision. A copied URL does not authorize a read or a change. |
 | `pass` | `ref` (one or more need or conversation ids) | For each: hides a need, closes one's own need, or leaves a conversation, which carries on without them if two or more are still in it — and says which, or that it was already done |
 | `community` | `action` and what it needs | `create` (`name`); `join` (`invite_link`); `invite` (`community_id`): the link, any member; `leave` (`community_id`); `report` (`ref`). Owner only, while a member (one who has left is told so): `rename`, `new_link` (the old link stops working, and someone it sent to connect joins nothing through it), `remove` (`ref`: a need, a conversation of theirs, or a report), `dismiss` (`ref`: a report). In a conversation of several people, `report` and `remove` name one of them by seat, `c-…:2` |
 | `forget_me` | `confirm="delete everything"` | Erases the person: name, contact, about, nudge topic, needs, yeses and yes page, access — and empties every conversation they were in, on both sides, and what the others' yes pages showed of it, because the other side's messages may name them |
@@ -178,65 +181,31 @@ themselves in the meantime.
 
 ## 5. Transport and identity
 
-The reference transport is [MCP](https://modelcontextprotocol.io) tools over streamable HTTP, at one connector
-URL for everyone (`<server>/mcp`), with OAuth 2.1 sign-in: the authorization code with PKCE, dynamic client
-registration, and the metadata of RFC 8414 and RFC 9728. An app that adds the URL sends its person to the
-server's Allow page, which asks for nothing — no email, no password, no name — and knows nobody: the connection
-the app then holds is the person. Nobody exists, or counts in an owner's number, until their own AI has called:
-the first tool call through a new connection makes the person, subject to the limits in §4.
+The reference transport is [MCP](https://modelcontextprotocol.io) over streamable HTTP at `<server>/mcp`, protected
+by OAuth 2.1 with authorization code, PKCE, dynamic client registration, and the discovery metadata of RFC 8414 and
+RFC 9728. ChatGPT and Claude users sign in on the first-party Bridge site, then approve the connection on its Allow
+page. A later authorization in the same Bridge account reuses the existing person. Passwords and legacy recovery
+credentials must remain within the browser sign-in flow. OAuth authorization codes pass from Bridge to the registered
+client's callback without entering a model prompt or tool.
 
-An invite page remembers its invite code in that browser for a day, in a cookie holding the code and nothing
-else, and sends the person on to add Bridge to their AI; pressing Join with Claude or with ChatGPT remembers which,
-in a second cookie, and the code then goes only to a sign-in that returns to that app. The Allow page names that
-community, and the first call joins it. Where the code did not come through — another browser, an app's own sign-in window, an invite
-replaced meanwhile — the person pastes the invite link into the chat and says "join this", as anyone already in
-does. The invite page first asks whether the person already uses Bridge, and says how to join from their
-chat if so. Later memberships come from `community` join or create.
+An invite link grants access to a community, with its usual join and membership checks. A browser may remember it
+for a day so the corresponding authorization can join the community. An invite is separate from the person's account.
+Users can disconnect their existing AI apps from their authenticated Bridge account.
 
-A connection lasts until it is ended. Its access token is renewed without asking, and the token that renews it
-neither expires nor is replaced, since a connection whose renewal failed would ask for Allow again and make
-someone new. Allow always makes someone new: removing Bridge from an app and adding it again is a new
-connection. A code joins connections to one person. `setup` with `another_app` gives one: used once, within an
-hour, in a connection that holds nothing yet (no name, contact, notes, nudges, open needs, conversations or
-community of its own), it makes that connection this person, who joins whatever communities it had joined, and
-erases the empty account it had made. `new_link` gives one too, and when it is used, every other connection of
-the person ends, the one that asked included: for when someone else may have had access, and to move off an
-older link. A brand-new connection that holds nothing asks its person whether they already use Bridge in
-another app, and how to bring the code over if so.
+Existing OAuth grants remain attached to their people until revoked. Older secret connector URLs may continue to
+work for the clients that already hold them. A person holding an older personal connector URL or an unexpired old
+account credential that actually opens their private key can transfer their account on Bridge's website. This does
+not create a new person or copy memberships. An old credential that cannot open the key must not reassign the account.
 
-Earlier revisions gave each person a connector URL of their own, with a secret in it (`/c/<secret>/mcp`). A
-server MAY keep serving the ones it issued, and MUST NOT make anyone new through one.
+**Locks.** Member text, contact information, and the account private key are stored encrypted. The private key
+can be opened via an authorized connector or an authenticated browser session. A browser account key is wrapped using
+a secret derived from its password with a unique salt. The confirmation page requires browser sign-in. Bridge stores
+only a hash of the session token and a wrapped account key. OAuth tokens are scoped to their originating grants and
+are revoked when the account deletes or disconnects them. Retention and the distinction between stored and in-transit
+data are disclosed in the operator's privacy policy.
 
-**Locks.** A server MUST keep everything a member wrote — name, contact, `about`, needs, messages, a community's
-name and its invite code — only locked, so that nothing it stores, and no backup of it, opens without a key that one
-of the members it is for holds through their own connection. In the reference implementation (`bridge/vault.py`)
-each person has a key pair whose private half is stored only locked under their connections' secrets: a renewal
-token, an older connector link's secret, a code, each kept by the server only as a hash. Each community, need and
-conversation has a key of its own, sealed to each person who may read it; a community's is also locked under its
-invite code, which is how a newcomer gets it, and a conversation's needs open with the conversation's key, so that
-everyone in it reads them. A name and contact are sealed, at each yes, to the others in the conversation, and shown
-only once it is a deal. A person's yes page has a key of its own, locked under the page's link and sealed to them;
-what it shows of each yes is locked under that key, so the page opens with its link alone, and a call of theirs
-can add to it. Using a `new_link` code gives the page a new link, and the old one stops working. A code from `another_app` or `new_link` carries the person's key, locked under the code; a
-code an operator makes holds none, and whoever uses it starts over: what was locked for the old key cannot be
-opened again by anyone, and their communities open again only with their invite links. A server holds a person's
-key only in a call that came through one of their connections, and for that call alone. It MAY see what it needs
-to keep the rules: who is in which community, who is in which conversation, when things happen, how many, and the
-ntfy topic it nudges. What passes through a server while it delivers a call is in its memory; that it goes no
-further rests on the server running the code it publishes, and a server that publishes its code SHOULD say which
-version is running (the reference implementation's `/health`) and tag every version that has run, where its code is
-published. A database from before locks MAY keep each person's key open until each connection they already had has
-taken its own copy, for at most two weeks.
-
-Only an event (below) reaches into an assistant's chat unasked. A person hears about a need when they ask their
-assistant what is waiting: in the chat, through an app they told to watch Bridge, which is then woken, or on a
-schedule they set up where their app allows it. A person MAY ask for a nudge when something is aimed
-at them — a message or new conversation from the other side, a deal, a report to them as owner — at most once
-every ten minutes. `notify` is `on` or `off`. The first `on` makes an unguessable ntfy.sh topic and returns it.
-`on` again sends one test line, at most once a day. `off` clears the topic, so a later `on` makes a new one. A
-nudge is one fixed line: it never says what or who, is never sent for a yes, and MUST NOT hold up or undo what
-caused it. ntfy.sh sees when a topic is nudged. Whoever sees the phone it rings on can tie its moment to what
-they sent.
+An app may subscribe to a wake-up when its person asks. Older phone notification settings do not create a chat tool
+for managing notifications or return a topic credential to a model.
 
 An app that can be woken MAY subscribe, through a connection made by signing in, to one event: `waiting` (MCP
 Events, by webhook). Before anything is sent, the app echoes a challenge, signed with its secret, at the address

@@ -14,7 +14,16 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
+
+WEB_ACCOUNTS = """
+CREATE TABLE web_accounts (
+  handle TEXT PRIMARY KEY, person_id TEXT NOT NULL UNIQUE, salt TEXT NOT NULL, person_key TEXT NOT NULL
+);
+CREATE TABLE web_attempts (
+  bucket INTEGER NOT NULL, subject TEXT NOT NULL, attempts INTEGER NOT NULL, PRIMARY KEY (bucket, subject)
+);
+"""
 
 # Sign-in (OAuth, PROTOCOL.md §5).
 SIGN_IN = """
@@ -108,10 +117,11 @@ DELETE FROM reveals WHERE conversation_id IN (SELECT id FROM conversations WHERE
 PRAGMA user_version=10;
 COMMIT;
 """,
+    10: "BEGIN;\n" + WEB_ACCOUNTS + "PRAGMA user_version=11;\nCOMMIT;",
 }
 
 
-SCHEMA = """
+SCHEMA = WEB_ACCOUNTS + """
 -- `name` and `contact` are shown to one person only: the other side of a deal. `about` is never shown
 -- to anyone; it is the person's own assistant's notes, read back to it and nothing else. All three are locked under
 -- the person's own key (bridge/vault.py); `public` is the half anyone may seal to them with.

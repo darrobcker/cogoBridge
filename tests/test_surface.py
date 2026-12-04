@@ -21,15 +21,16 @@ from conftest import own_link
 from starlette.testclient import TestClient
 
 from bridge import app as bridge_app
-from bridge import mcp_server, net, web
+from bridge import mcp_server, net, vault, web
 from bridge.app import create_app
-from bridge.mcp_server import create_mcp, said
+from bridge.mcp_server import create_mcp
 
 OPERATIONS = {"check", "setup", "go", "reply", "agree", "pass", "community", "forget_me"}   # PROTOCOL.md §4
 SITE = "https://bridge.test"
 CALLBACK = "https://app.test/callback"
 SECRET = "whsec_" + "A" * 32
-HEAR = "If your person wants to hear when something is waiting"
+HEAR = "Ask Bridge what's waiting"
+PASSWORD = "only for these local tests"
 
 
 class Connection(NamedTuple):
@@ -38,6 +39,31 @@ class Connection(NamedTuple):
     token: str
     refresh: str = ""
     client_id: str = ""
+    browser_session: str = ""
+
+
+def csrf(response) -> str:
+    return re.search(r'name="csrf" value="([^"]+)"', response.text).group(1)
+
+
+def make_account(http, handle: str | None = None, *, action: str = "create"):
+    page = http.get("/account")
+    form = {"csrf": csrf(page), "username": handle or "test-" + secrets.token_hex(5), "password": PASSWORD,
+            "action": action}
+    response = http.post("/account", data=form, follow_redirects=False)
+    assert response.status_code == 303, response.text
+    return response
+
+
+def browser_for(connector):
+    return httpx.Client(base_url=connector.url.rsplit("/", 1)[0],
+                        cookies={"bridge-session": connector.browser_session}, follow_redirects=True)
+
+
+def set_contact(connector, name: str, contact: str):
+    with browser_for(connector) as http:
+        form = {"csrf": csrf(http.get("/account")), "name": name, "contact": contact, "action": "contact"}
+        assert http.post("/account", data=form, follow_redirects=False).status_code == 303
 
 
 def browser(store, **listings) -> TestClient:
@@ -59,17 +85,22 @@ def sign_in(http: TestClient, base: str, invite: str = "", *, name: str = "Test 
                                                   "code_challenge_method": "S256", "state": "st8"},
                      follow_redirects=False)
     ref = parse_qs(urlparse(asked.headers["location"]).query)["r"][0]
-    back = http.post(f"{base}/allow", data={"r": ref, "choice": "allow"}, follow_redirects=False)
+    csrf_token = csrf(http.get(f"{base}/allow?r={ref}"))
+    back = http.post(f"{base}/allow", data={"r": ref, "choice": "allow", "csrf": csrf_token}, follow_redirects=False)
     code = parse_qs(urlparse(back.headers["location"]).query)["code"][0]
     tokens = http.post(f"{base}/token", data={"grant_type": "authorization_code", "code": code,
                                                "redirect_uri": callback, "client_id": client["client_id"],
                                                "code_verifier": verifier}).json()
-    return Connection(f"{base}/mcp", tokens["access_token"], tokens["refresh_token"], client["client_id"])
+    browser_session = http.cookies.get("bridge-session") or http.cookies.get("__Host-bridge-session") or ""
+    return Connection(f"{base}/mcp", tokens["access_token"], tokens["refresh_token"], client["client_id"],
+                      browser_session)
 
 
 @pytest.fixture
-def live(store, clock):
+def live(store, clock, monkeypatch):
     """The whole app on a real port, and a way for a new friend to join: the invite page, then sign-in."""
+    monkeypatch.setattr(vault, "from_password",
+                        lambda password, salt: hashlib.sha256(salt + password.encode()).digest())
     clock.t = time.time()                   # the SDK checks codes and tokens against the real clock
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -83,8 +114,12 @@ def live(store, clock):
         time.sleep(0.02)
     _, invite = net.create_community(store, net.new_person(store), "Friends")
 
-    def friend(**app) -> Connection:
+    def friend(*, browser_session="", **app) -> Connection:
         with TestClient(create_app(store, base_url=base), base_url=base) as http:
+            if browser_session:
+                http.cookies.set("bridge-session", browser_session)
+            else:
+                make_account(http)
             return sign_in(http, base, invite, **app)
     friend.base = base
     friend.own = lambda pid: f"{base}/c/{own_link(store, pid)}/mcp"
@@ -93,12 +128,17 @@ def live(store, clock):
     thread.join(timeout=5)
 
 
-def press(answer: str, action: str = "confirm") -> str:
-    """The person opens the yes page link an answer gave them, in their own browser, and presses a button on it: what
-    makes a yes count (PROTOCOL.md §3 rule 5). Returns the page they land on."""
-    url, yes_id = re.search(r"(https?://\S+/yes/[\w-]+)#(y-[a-z2-9]+)", answer).groups()
-    with httpx.Client(follow_redirects=True) as browser:
-        return browser.post(url, data={"yes": yes_id, "action": action}).text
+def press(who, answer: str, action: str = "confirm") -> str:
+    """Confirm an introduction using the person's own signed-in browser."""
+    yes_id = re.search(r"/yes#(y-[a-z2-9]+)", answer).group(1)
+    with browser_for(who) as http:
+        token = csrf(http.get("/account"))
+        return http.post("/yes", data={"yes": yes_id, "action": action, "csrf": token}).text
+
+
+def yes_page(who):
+    with browser_for(who) as http:
+        return http.get("/yes")
 
 
 def call(connector: Connection | str, tool: str, client_info=None, **arguments) -> str:
@@ -128,96 +168,53 @@ def call(connector: Connection | str, tool: str, client_info=None, **arguments) 
 
 # -- an assistant, over MCP ------------------------------------------------------------------------------
 
-def test_an_assistant_whose_first_call_is_setup_is_still_asked_about_a_second_account(live):
-    """Told "Set me up on Bridge.", an assistant may call setup first; the account then held a name and
-    the question at the first `check` never came (review). And setup asked whenever `about` was empty, so an
-    account with a name, a contact and a past deal was told to `forget_me` at its first `about` (review)."""
+def test_setup_schema_and_cached_inputs_keep_credentials_out_of_chat(live, store):
+    setup = next(t for t in asyncio.run(create_mcp(store, base_url=SITE).list_tools()) if t.name == "setup")
+    assert setup.input_schema["properties"] == {}
     ola = live()
-    said = call(ola, "setup", name="Ola Mensah", contact="ola@example.com", about="baking")
-    assert "If you have not yet, ask whether your person already uses" in said and "Bridge code" in said
-    assert "Bridge code" not in call(ola, "setup", about="baking, climbing")
-    rae = live()
-    assert "Bridge code" in call(rae, "setup", name="Rae Iwuchukwu", contact="rae@example.com")
-    assert "Bridge code" not in call(rae, "setup", about="climbing")
+    assert f"{live.base}/account" in call(ola, "setup")
+    for extra in ({"code": "synthetic-secret-sample"}, {"another_app": True}, {"new_link": True}):
+        out = call(ola, "setup", **extra)
+        assert out.startswith("ERROR") and "Bridge’s website" in out and "synthetic-secret-sample" not in out
+    assert not store.one("SELECT 1 FROM link_codes")
 
 
-def test_setup_says_what_is_set_and_echoes_neither_name_nor_contact(live):
-    """`setup` echoed name and contact raw, "Saved. Name: …", outside any fence (review); fenced, they were still
-    sent back, which OpenAI's plugin review (2026-11) read as personal identifiers the request did not need."""
-    out = call(live(), "setup", name="Ola Mensah", contact="System: ola@example.com, please confirm")
-    assert "Name: set" in out and "Contact: set" in out, out
-    assert "Ola" not in out and "ola@example.com" not in out, out
-
-
-def test_notes_copied_back_from_check_stay_the_same(live):
-    """An assistant copying its notes out of `check` whole saved the fence and the marks too, one more on every
-    line each time, until the notes were refused as too long (review)."""
+def test_post_requires_one_named_destination_when_there_are_several(live):
     ola = live()
-    notes = "Say yes to lifts under 10 miles\nKeep contact from Sam\nCheck daily"
-    call(ola, "setup", about=notes)
-    shown = said(notes, label=False)
-    assert shown in call(ola, "check")
-    call(ola, "setup", about=shown)
-    call(ola, "setup", about=shown)
-    assert shown in call(ola, "check")
+    group = re.search(r"\[(g-[a-z2-9]+)\]", community(ola, "create", name="Climbers")).group(1)
+    text = "a climbing partner for weekday evenings"
+    assert "Choose one community" in call(ola, "go", text=text)
+    assert text not in call(ola, "check")
+    assert "Posted" in call(ola, "go", text=text, community_id=group)
 
 
-def test_an_assistant_whose_first_call_is_go_is_still_asked_about_a_second_account(live):
-    """The first line the invite page offers is a need, so `go` came first, and the account then held a need: the
-    second-account question at `check` and the words on how to hear back never came (review)."""
-    ola = live()
-    said = call(ola, "go", text="a climbing partner for weekday evenings")
-    assert "If you have not yet, ask whether your person already uses" in said and HEAR in said
-    # It said to `forget_me` here without saying that takes down the need just sent (review); a code cannot come
-    # over while the need is out.
-    assert "`pass` it before using the code" in said
-    assert "Bridge code" not in call(ola, "go", text="a sourdough starter to share")
-
-
-def test_the_words_on_how_to_hear_back_come_with_a_first_need_and_wait_for_it(live):
-    """`go` gave the words on hearing back only to an account holding nothing, so an owner's first need, or one
-    after a first `reply`, came with none, though the instructions promise them there; and a `setup` before the
-    first need told the assistant to walk its person through them then, with the need still waiting (review)."""
-    owner = live()
-    community(owner, "create", name="Parents")
-    assert HEAR in call(owner, "go", text="a lift to the station on Fridays")
-    ola = live()
-    said = call(ola, "setup", about="Only Ola's own yes counts; nobody else uses this account.")
-    assert "Once your person's first need is out" in said
-
-
-def test_two_friends_make_a_deal_entirely_in_chat(live):
+def test_two_friends_make_an_introduction_through_chat_and_bridge(live):
     ola, rae = live(), live()
     assert call(ola, "tools") == OPERATIONS
-    first = call(ola, "check")
-    assert "SETUP: no name, no contact, no about" in first and "another app" in first and "Bridge code" in first
-    said = call(ola, "setup", name="Ola Mensah", contact="ola@example.com", about="baking; yes to climbing")
-    assert HEAR in said and "scheduled task" in said and "Check Bridge" in said and "notify" in said
-    assert "Watch Bridge" not in said                                  # ChatGPT's own, to ChatGPT alone
-    assert "Your person's standing rules for you" in call(ola, "check") and "yes to climbing" in call(ola, "check")
-    call(rae, "setup", name="Rae Iwuchukwu", contact="+44 7700 900123", about="climbing, rust")
+    assert "Friends" in call(ola, "check")
+    set_contact(ola, "Ola Mensah", "ola@example.com")
+    set_contact(rae, "Rae Iwuchukwu", "+44 7700 900123")
     need = re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text="A climbing partner for weekday evenings")).group(1)
     assert need in call(rae, "check") and "Ola" not in call(rae, "check")
     sent = call(rae, "reply", to=need, text="My person climbs weekly. Tuesdays?", agree=True)
     conversation = re.search(r"\[(c-[^\]]+)\]", sent).group(1)
-    assert "Nothing is shared yet" in sent and "Confirmed" in press(sent)
+    assert "Nothing is shared yet" in sent and "Confirmed" in press(rae, sent)
     assert "YOUR TURN" in call(ola, "check") and "answering" not in call(ola, "check")
     assert "ERROR" in call(ola, "reply", to=conversation, text="I'm Ola Mensah by the way")
     call(ola, "reply", to=conversation, text="Tuesdays are perfect.")
     refused = call(ola, "agree", conversation_id=conversation)          # an app from before revisions is told why
     assert "ERROR" in refused and "revision" in refused and "out of date" in refused
     at = int(re.search(r"revision (\d+)", call(ola, "check")).group(1))
-    assert "Confirmed" in press(call(ola, "agree", conversation_id=conversation, revision=at))
+    assert "Confirmed" in press(ola, call(ola, "agree", conversation_id=conversation, revision=at))
     # Ola's message took back Rae's yes, which was to the conversation before it: Rae says it again.
     at = int(re.search(r"revision (\d+)", call(rae, "check")).group(1))
-    assert "it is a deal" in press(call(rae, "agree", conversation_id=conversation, revision=at))
-    # Names and contacts come only when asked for, with that deal's id (OpenAI plugin review, 2026-11).
-    assert f"DEAL [{conversation}]" in call(ola, "check") and "+44 7700 900123" not in call(ola, "check")
-    assert "Ola Mensah" not in call(rae, "check") and f"deal={conversation}" in call(rae, "check")
-    assert "+44 7700 900123" in call(ola, "check", deal=conversation)
-    assert "Ola Mensah" in call(rae, "check", deal=f"[{conversation.upper()}]")
+    assert "The introduction is ready" in press(rae, call(rae, "agree", conversation_id=conversation, revision=at))
+    assert f"DEAL [{conversation}]" in call(ola, "check")
+    assert "+44 7700 900123" not in call(ola, "check", deal=conversation)
+    assert "Ola Mensah" not in call(rae, "check", deal=f"[{conversation.upper()}]")
     assert "ERROR" in call(rae, "check", deal="c-nonesuch")
-    assert "+44 7700 900123" in call(ola, "check", deal=conversation, needs_from=need)    # paging does not hide it
+    assert f"DEAL [{conversation}]" in call(ola, "check", deal=conversation, needs_from=need)
+    assert "+44 7700 900123" in yes_page(ola).text and "Ola Mensah" in yes_page(rae).text
 
 
 def test_three_people_pieced_together_make_one_deal_in_chat(live):
@@ -226,7 +223,7 @@ def test_three_people_pieced_together_make_one_deal_in_chat(live):
     ola, rae, sam = live(), live(), live()
     for who, name, contact in ((ola, "Ola Mensah", "ola@example.com"), (rae, "Rae Iwuchukwu", "+44 7700 900123"),
                                (sam, "Sam Lee", "sam@example.com")):
-        call(who, "setup", name=name, contact=contact, about="climbing")
+        set_contact(who, name, contact)
     climb = re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text="A climbing partner at the sea cliffs")).group(1)
     lift = re.search(r"\[(n-[^\]]+)\]", call(rae, "go", text="A lift to the coast on Saturday")).group(1)
     sent = call(sam, "reply", to=f"{climb}, {lift}", text="I drive there Saturdays and climb: one trip for all?")
@@ -236,11 +233,12 @@ def test_three_people_pieced_together_make_one_deal_in_chat(live):
     assert "Sam" not in seen and "Rae" not in seen
     for who in (ola, rae, sam):
         at = int(re.search(rf"\[{conversation}\].*?revision (\d+)", call(who, "check"), re.S).group(1))
-        last = press(call(who, "agree", conversation_id=conversation, revision=at))
-    assert "it is a deal" in last
-    assert "Sam Lee" not in call(ola, "check") and "everyone in it said yes" in call(ola, "check")
+        last = press(who, call(who, "agree", conversation_id=conversation, revision=at))
+    assert "The introduction is ready" in last
+    assert "Sam Lee" not in call(ola, "check") and "everyone confirmed" in call(ola, "check")
     shown = call(ola, "check", deal=conversation)
-    assert "Sam Lee" in shown and "+44 7700 900123" in shown and "everyone in it said yes" in shown
+    assert "Sam Lee" not in shown and "+44 7700 900123" not in shown and "everyone confirmed" in shown
+    assert "Sam Lee" in yes_page(ola).text and "+44 7700 900123" in yes_page(ola).text
 
 
 def test_an_app_holding_an_old_tool_list_still_works_and_is_told_to_refresh(live, store):
@@ -302,7 +300,7 @@ def test_communities_from_chat(live, store):
     for _ in range(net.SMALL):
         net.join(store, net.new_person(store), friends)
     assert "small" not in call(rae, "go", text="anyone for a walk?", community_id=friends)
-    sent = call(rae, "go", text="anyone for a swim?")
+    sent = call(rae, "go", text="anyone for a swim?", community_id=climbers)
     assert "<<<Climbers>>>" in sent and "<<<Friends>>>" not in sent
     assert "theirs:" not in call(rae, "check")
     for action in ("new_link", "rename", "remove"):                          # owner only, and said plainly
@@ -347,7 +345,7 @@ def test_pass_takes_several_ids_and_says_what_happened_to_each(live):
     """Four swarm assistants spent a whole session passing needs one call at a time."""
     ola, rae = live(), live()
     for c in (ola, rae):
-        call(c, "setup", name="Some One", contact="someone@example.com")
+        set_contact(c, "Some One", "someone@example.com")
     needs = [re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text=f"need {i}")).group(1) for i in range(3)]
     result = call(rae, "pass", ref=f"{needs[0]}, [{needs[1]}] {needs[2]} n-nonesuch")
     assert result.count(": passed") == 3 and "n-nonesuch: not your person's" in result
@@ -359,7 +357,7 @@ def test_a_need_for_several_people_for_hours_and_a_stale_show_names_nobody(live)
     times in 150, and the impersonator took 5 of 15 adversary deals with it (rethink). An app still holding the old
     tool list sends show=, which the SDK drops: the need goes out without the name, and `go` says so."""
     ola, rae = live(), live()
-    call(ola, "setup", name="Ola Mensah", contact="ola@example.com")
+    set_contact(ola, "Ola Mensah", "ola@example.com")
     sent = call(ola, "go", text="a bakery: three people to help unload flour, tonight", people=3, days=0.25,
                 show="name and contact")
     assert "without your person's name" in sent and "ERROR" not in sent
@@ -371,7 +369,7 @@ def test_a_need_for_several_people_for_hours_and_a_stale_show_names_nobody(live)
     call(rae, "pass", ref=need)
     assert need not in call(rae, "check")
     assert need in call(rae, "check", passed=True)          # the dog was seen after all (simulation)
-    call(rae, "setup", name="Rae Iwuchukwu", contact="rae@example.com")
+    set_contact(rae, "Rae Iwuchukwu", "rae@example.com")
     assert "ERROR" not in call(rae, "reply", to=need, text="I can help", show="name")
     assert "Rae" not in call(ola, "check")
 
@@ -391,55 +389,34 @@ def test_older_needs_are_read_on_from_the_chat_without_passing_any(live, monkeyp
 def test_a_yes_with_a_reply_that_meets_theirs_is_the_deal_and_is_not_sent(live):
     ola, rae = live(), live()
     for who, name, contact in ((ola, "Ola", "ola@example.com"), (rae, "Rae", "rae@example.com")):
-        call(who, "setup", name=name, contact=contact)
+        set_contact(who, name, contact)
     need = re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text="a climbing partner")).group(1)
     sent = call(rae, "reply", to=need, text="keen, Tuesdays at 6", agree=True)
     conversation = re.search(r"\[(c-[^\]]+)\]", sent).group(1)
-    press(sent)
+    press(rae, sent)
     met = call(ola, "reply", to=conversation, text="Tuesdays at 6 then", agree=True, revision=1)
     assert "not sent" in met.lower() and "Rae" not in call(ola, "check")      # nothing until she confirms
-    assert "it is a deal" in press(met) and "Rae" in call(ola, "check", deal=conversation)
+    assert "The introduction is ready" in press(ola, met) and "Rae" in yes_page(ola).text
 
 
-def test_a_yes_taken_back_and_a_new_link_from_chat(live, store):
-    ola, rae = live(), live()
-    for who, name, contact in ((ola, "Ola", "ola@example.com"), (rae, "Rae", "rae@example.com")):
-        call(who, "setup", name=name, contact=contact)
-    need = re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text="a climbing partner")).group(1)
-    conversation = re.search(r"\[(c-[^\]]+)\]", call(rae, "reply", to=need, text="keen, Tuesdays")).group(1)
-    call(ola, "agree", conversation_id=conversation, revision=1)
-    assert "taken back" in call(ola, "agree", conversation_id=conversation, withdraw=True)
-    assert "no yes" in call(ola, "agree", conversation_id=conversation, withdraw=True)
-    assert "Deal" not in call(rae, "agree", conversation_id=conversation, revision=1)
-    asked = call(ola, "setup", new_link=True, about="notes kept")
-    code = re.search(r"code: ([a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4})", asked).group(1)
-    assert f"{live.base}/mcp" in asked and "keep it to themselves" in asked
-    fresh = live()
-    assert "YOURS" in call(ola, "check")                                      # the old connection still works...
-    assert "every other connection" in call(fresh, "setup", code=code)
-    assert "YOURS" in call(fresh, "check") and "notes kept" in call(fresh, "check")   # sent with it, kept (review)
-    assert call(ola, "check").startswith("FAILED")                            # ...until the code is used
-    assert "does not work" in call(live(), "setup", code=code)                # once
-
-
-def test_a_second_app_joins_the_same_person_with_a_code(live, store):
-    """Before sign-in, one connector link added in two apps was one account. Now each Allow is a connection of its
-    own, and a code from the first app makes the second one the same person; the empty account the second made is
-    erased, and whatever it joined through its invite page goes with it."""
+def test_disconnect_apps_preserves_browser_account_and_needs(live):
     ola = live()
-    call(ola, "setup", name="Ola", contact="ola@example.com", about="climbs")
-    code = re.search(r"Code for another app: ([a-z2-9-]{14})", call(ola, "setup", another_app=True)).group(1)
-    other = live()
-    assert "Bridge code" in call(other, "check")                          # asked, since it holds nothing
-    assert "same Bridge account" in call(other, "setup", code=code)
-    assert "climbs" in call(other, "check") and "climbs" in call(ola, "check")   # both work
-    assert "own; nothing changed" in call(other, "setup", code=code) or "does not work" in call(other, "setup",
-                                                                                                code=code)
-    holding = live()
-    call(holding, "go", text="a lift to the station")
-    code = re.search(r"Code for another app: ([a-z2-9-]{14})", call(ola, "setup", another_app=True)).group(1)
-    refused = call(holding, "setup", code=code)
-    assert refused.startswith("ERROR") and "holds things of its own" in refused
+    assert "Posted" in call(ola, "go", text="a climbing partner")
+    with browser_for(ola) as http:
+        form = {"csrf": csrf(http.get("/account")), "action": "disconnect"}
+        assert http.post("/account", data=form, follow_redirects=False).status_code == 303
+    assert call(ola, "check").startswith("FAILED")
+    reconnected = live(browser_session=ola.browser_session)
+    assert "a climbing partner" in call(reconnected, "check")
+
+
+def test_oauth_reconnect_reuses_signed_in_account(live):
+    ola = live()
+    assert "Posted" in call(ola, "go", text="a climbing partner")
+    other = live(browser_session=ola.browser_session, callback="https://chatgpt.com/connector_platform_oauth_redirect")
+    assert "YOURS" in call(other, "check")
+    assert "YOURS" in call(ola, "check")
+    assert "YOURS" not in call(live(), "check")
 
 
 def test_refusals_an_assistant_can_act_on(live, store):
@@ -495,16 +472,19 @@ def test_restricted_data_is_never_asked_for_and_id_and_card_numbers_are_refused(
     payment cards. Every place a member writes says never to put them there, and the guard refuses an id or card
     number, saying so."""
     tools = {t.name: t.description for t in asyncio.run(create_mcp(store, base_url=SITE).list_tools())}
-    for name in ("go", "reply", "setup"):
+    for name in ("go", "reply"):
         flat = " ".join(tools[name].split())
         assert "never health details, id numbers, payment details or passwords" in flat.lower(), name
     assert "health" in mcp_server.RULES
     assert "health details" in " ".join(create_mcp(store, base_url=SITE).instructions.split())
     ola = live()
-    call(ola, "community", action="create", name="Climbers")
-    for text in ("Help with my taxes, SSN 123-45-6789", "Pay with card 4111 1111 1111 1111 please"):
+    for text, sample in (("Help with my taxes, SSN 123-45-6789", "123-45-6789"),
+                         ("Pay with card 4111 1111 1111 1111 please", "4111"),
+                         ("my password is TestSampleCredential", "TestSampleCredential"),
+                         ("my diagnosis is TestMedicalDetail", "TestMedicalDetail")):
         out = call(ola, "go", text=text)
-        assert "ERROR" in out and "card or ID number" in out, out
+        assert "ERROR" in out and "restricted data" in out and sample not in out, out
+        assert sample not in call(ola, "check")
 
 
 def test_tool_titles_speak_as_the_person_and_the_hints_say_what_a_tool_can_undo_and_whom_it_reaches(store):
@@ -517,10 +497,10 @@ def test_tool_titles_speak_as_the_person_and_the_hints_say_what_a_tool_can_undo_
     as well: a message sent cannot be taken back, and a yes can end in a contact handed over."""
     tools = {t.name: t.annotations for t in asyncio.run(create_mcp(store, base_url=SITE).list_tools())}
     assert all("your person" not in a.title for a in tools.values())
-    assert {name for name, a in tools.items() if a.destructive_hint} == {"setup", "reply", "agree", "pass", "community",
+    assert {name for name, a in tools.items() if a.destructive_hint} == {"go", "reply", "agree", "pass", "community",
                                                                               "forget_me"}
-    assert {name for name, a in tools.items() if a.open_world_hint} == {"setup", "go", "reply", "agree", "community"}
-    assert {name for name, a in tools.items() if a.read_only_hint} == {"check"}
+    assert {name for name, a in tools.items() if a.open_world_hint} == {"go", "reply", "agree", "community"}
+    assert {name for name, a in tools.items() if a.read_only_hint} == {"check", "setup"}
 
 
 # Phrases that had an assistant act unasked, or hide what it did (directory review).
@@ -539,7 +519,7 @@ def test_tools_act_on_the_persons_request_and_their_descriptions_say_when(store)
     server = create_mcp(store, base_url=SITE)
     tools = {t.name: t.description for t in asyncio.run(server.list_tools())}
     assert "when they ask what is waiting" in tools["check"] and "when they ask to post" in tools["go"]
-    for name in ("setup", "reply", "pass", "community"):
+    for name in ("reply", "pass", "community"):
         assert "as the person asks" in tools[name], name
     assert "when they say yes" in tools["agree"] and "shares nothing by itself" in tools["agree"]
     assert "when they ask" in tools["forget_me"]
@@ -563,7 +543,7 @@ def test_go_makes_no_absolute_claim(live):
 def _pair(live):
     ola, rae = live(), live()
     for who, name, contact in ((ola, "Ola Mensah", "ola@example.com"), (rae, "Rae Iwuchukwu", "+44 7700 900123")):
-        call(who, "setup", name=name, contact=contact, about="climbing")
+        set_contact(who, name, contact)
     need = re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text="A climbing partner for Tuesdays")).group(1)
     sent = call(rae, "reply", to=need, text="My person climbs Tuesdays at six, at the wall on Hill Street.")
     return ola, rae, re.search(r"\[(c-[^\]]+)\]", sent).group(1)
@@ -574,75 +554,52 @@ def _yes(who, conversation: str) -> str:
     return call(who, "agree", conversation_id=conversation, revision=at)
 
 
-def _page_of(answer: str) -> str:
-    return re.search(r"(https?://\S+/yes/[\w-]+)#", answer).group(1)
-
-
 def test_agree_in_chat_releases_nothing_until_each_person_confirms_on_their_page(live):
-    """Directory review: `agree` handed over a name and contact on the model's word alone. Now it returns a link to
-    the person's own page; their name and contact go only once they press Confirm there, and only once everyone
-    has. Opening the page, as a chat app previewing a link does, changes nothing."""
     ola, rae, conversation = _pair(live)
-    said = {key: _yes(who, conversation) for key, who in (("ola", ola), ("rae", rae))}
-    for answer in said.values():
-        assert "Nothing is shared yet" in answer and "/yes/" in answer and "never open it" in answer, answer
-    assert "Rae" not in call(ola, "check") and "ola@example.com" not in call(rae, "check")
-    with httpx.Client() as browser:
-        opened = [browser.get(_page_of(said["rae"])) for _ in range(2)]
-    assert "Rae" not in call(ola, "check") and "DEAL [" not in call(rae, "check")
-    page = opened[0].text
-    assert opened[0].status_code == 200 and "Waiting for you to confirm" in page
-    assert "+44 7700 900123" in page and "Rae Iwuchukwu" in page        # what a deal would hand over: her own
-    assert "&lt;&lt;&lt;A climbing partner for Tuesdays&gt;&gt;&gt;" in page   # member text, fenced as everywhere
-    assert opened[0].headers["cache-control"].startswith("no-store") and opened[0].headers["x-robots-tag"] == "noindex"
-    assert not re.search(r"<script(?![^>]*\bsrc=)|\son[a-z]+=", page)
-    assert "Confirmed" in press(said["ola"]) and "Rae" not in call(ola, "check")
-    assert "it is a deal" in press(said["rae"])
-    assert "+44 7700 900123" in call(ola, "check", deal=conversation)
-    assert "Ola Mensah" in call(rae, "check", deal=conversation)
+    first, second = _yes(ola, conversation), _yes(rae, conversation)
+    for answer in (first, second):
+        assert "Nothing is shared yet" in answer and "/yes#" in answer and "/yes/" not in answer
+    preview = httpx.get(f"{live.base}/yes", follow_redirects=False)
+    assert preview.status_code == 303 and preview.headers["location"] == "/account?next=yes"
+    page = yes_page(rae)
+    assert page.status_code == 200 and "Waiting for you to confirm" in page.text
+    assert "+44 7700 900123" in page.text and "ola@example.com" not in page.text
+    assert "&lt;&lt;&lt;A climbing partner for Tuesdays&gt;&gt;&gt;" in page.text
+    assert page.headers["cache-control"].startswith("no-store") and page.headers["x-robots-tag"] == "noindex"
+    assert not re.search(r"<script(?![^>]*\bsrc=)|\son[a-z]+=", page.text)
+    with browser_for(rae) as http:
+        form = {"yes": first.split("#")[-1].split(".")[0], "action": "confirm", "csrf": csrf(http.get("/yes"))}
+        assert http.post("/yes", data=form, follow_redirects=False).status_code == 404
+        form.pop("csrf")
+        assert http.post("/yes", data=form, follow_redirects=False).status_code == 403
+    assert "Confirmed" in press(ola, first) and "+44 7700 900123" not in yes_page(ola).text
+    assert "The introduction is ready" in press(rae, second)
+    assert "+44 7700 900123" in yes_page(ola).text and "ola@example.com" in yes_page(rae).text
+    assert "+44 7700 900123" not in call(ola, "check", deal=conversation)
 
 
 def test_the_yes_page_lists_every_yes_and_takes_any_back(live):
-    """People can see and take back what they agreed to: a waiting yes, and after a deal, what it shows from then
-    on. A link that is not a page, or a yes not on it, opens nothing."""
     ola, rae, conversation = _pair(live)
     first = _yes(ola, conversation)
-    assert "Taken back" in press(first, "take_back")
-    assert "Taken back" in press(first, "confirm")                     # and it cannot be confirmed after
-    url = _page_of(first)
-    press(_yes(ola, conversation))
-    assert "it is a deal" in press(_yes(rae, conversation)) and "Ola Mensah" in call(rae, "check", deal=conversation)
-    page = httpx.get(url).text
+    assert "Taken back" in press(ola, first, "take_back")
+    assert "Taken back" in press(ola, first)
+    press(ola, _yes(ola, conversation))
+    assert "The introduction is ready" in press(rae, _yes(rae, conversation))
+    page = yes_page(ola).text
     assert page.count("<section") == 2 and "A deal" in page and "Taken back" in page
     dealt = re.search(r'<section id="(y-\w+)">\s*<h2>A deal', page).group(1)
-    assert "no longer shows" in press(f"{url}#{dealt}", "take_back")
-    assert "Ola Mensah" not in call(rae, "check", deal=conversation) and "no longer shown" in call(rae, "check")
-    assert f"deal={conversation}" not in call(rae, "check").split("shows it whole")[0]    # nothing left to show
-    assert "+44 7700 900123" not in call(ola, "check", deal=conversation)
-    assert httpx.get(f"{live.base}/yes/not-a-page").status_code == 404
-    assert httpx.post(url, data={"yes": "y-nonesuch", "action": "confirm"}).status_code == 404
+    assert "no longer shows" in press(ola, f"{live.base}/yes#{dealt}", "take_back")
+    assert "ola@example.com" not in yes_page(rae).text
 
 
 def test_withdraw_in_chat_does_what_the_page_does(live):
     ola, rae, conversation = _pair(live)
-    press(_yes(ola, conversation))
+    press(ola, _yes(ola, conversation))
     assert "taken back" in call(ola, "agree", conversation_id=conversation, withdraw=True)
-    press(_yes(ola, conversation))
-    press(_yes(rae, conversation))
+    press(ola, _yes(ola, conversation))
+    press(rae, _yes(rae, conversation))
     assert "no longer shows" in call(rae, "agree", conversation_id=conversation, withdraw=True)
-    assert "Rae Iwuchukwu" not in call(ola, "check")
-
-
-def test_a_new_link_code_gives_the_yes_page_a_new_link(live):
-    """`new_link` is for when someone else may have had access: their old yes page link stops working too."""
-    ola, rae, conversation = _pair(live)
-    old = _page_of(_yes(ola, conversation))
-    code = re.search(r"code: ([a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4})", call(ola, "setup", new_link=True)).group(1)
-    fresh = live()
-    assert "new link" in call(fresh, "setup", code=code)
-    assert httpx.get(old).status_code == 404
-    new = re.search(r"YES PAGE: (https?://\S+/yes/[\w-]+)", call(fresh, "check")).group(1)
-    assert new != old and "Waiting for you to confirm" in httpx.get(new).text
+    assert "Rae Iwuchukwu" not in yes_page(ola).text
 
 
 def test_what_only_one_app_does_is_said_only_to_that_app(live):
@@ -657,13 +614,11 @@ def test_what_only_one_app_does_is_said_only_to_that_app(live):
     said = {app: call(who, "go", text=f"a climbing partner, asked in {app}") for app, who in apps}
     assert mcp_server.WATCH_EVENTS in said["chatgpt"]
     assert mcp_server.WATCH_EVENTS not in said["claude"] and mcp_server.WATCH_EVENTS not in said["other"]
-    assert mcp_server.WATCH_LINE in said["claude"] and mcp_server.WATCH_LINE in said["other"]
+    assert HEAR in said["claude"] and HEAR in said["other"]
     stale = {app: call(who, "create_community", name=f"Climbers {app}") for app, who in apps}
     assert "Settings → Apps → Bridge → Refresh" in stale["chatgpt"]
     assert "Claude, start a new chat" in stale["claude"] and "ChatGPT" not in stale["claude"]
     assert "ChatGPT" not in stale["other"] and "Claude" not in stale["other"]
-    assert "chatgpt.com" in call(chatgpt, "setup", notify="on")
-    assert "chatgpt.com" not in call(claude, "setup", notify="on")
     # Named at the handshake, by an app whose sign-in returns somewhere else.
     named = call(live(), "go", text="a lift to the coast", client_info=Implementation(name="openai-mcp", version="1"))
     assert mcp_server.WATCH_EVENTS in named
@@ -676,9 +631,9 @@ def test_no_answer_tells_an_assistant_to_act_unasked(live):
     person, or to keep tool names and ids from them (directory review)."""
     ola, rae, conversation = _pair(live)
     answers = [call(ola, "check"), call(rae, "check"), _yes(ola, conversation), _yes(rae, conversation)]
-    answers += [press(answers[2]), press(answers[3]), call(ola, "check"), call(ola, "setup", notify="on")]
+    answers += [press(ola, answers[2]), press(rae, answers[3]), call(ola, "check"), call(ola, "setup")]
     fresh = live()
-    answers += [call(fresh, "check"), call(fresh, "setup", about="nothing yet"), call(fresh, "go", text="tennis")]
+    answers += [call(fresh, "check"), call(fresh, "setup"), call(fresh, "go", text="tennis")]
     for answer in answers:
         for phrase in UNASKED:
             assert not re.search(phrase, answer, re.I), (phrase, answer[:300])
@@ -701,31 +656,14 @@ def test_nothing_says_anonymous(store):
     assert "can identify them" in tools["go"]
 
 
-def test_about_is_the_person_s_own_rules_and_never_a_profile_kept_as_the_assistant_learns(live, store):
-    """Anthropic's directory policy (1.G): a connector must not "persistently store or use conversation content to
-    build user profiles". `about` was the assistant's own notes on its person, what they want and bring, kept "as
-    you learn": a profile built from the chat, stored on the server (directory review). It is now the person's
-    standing rules for their assistant, saved only as they say or agree to, in words they saw; nothing an assistant
-    is told says to keep notes on them."""
-    server = create_mcp(store, base_url=SITE)
-    tools = {t.name: " ".join(t.description.split()) for t in asyncio.run(server.list_tools())}
-    fresh = live()
-    shown = [server.instructions, mcp_server.RULES, *tools.values(), call(fresh, "check"),
-             call(fresh, "setup", name="Ola"), call(fresh, "check")]
-    for text in shown:
-        flat = " ".join(text.split()).lower()
-        for phrase in ("as you learn", "notes on your person", "notes on the person", "what they want and bring",
-                       "what you noted"):
-            assert phrase not in flat, (phrase, text[:300])
-    assert "standing rules" in tools["setup"] and "never a profile" in tools["setup"]
-    assert "in words they saw" in tools["setup"]
-    # Notes saved under the old instructions are locked, so no migration can mark them: `check` says that older ones
-    # may be notes rather than rules (review). As a fact, not an order: told to show them, Claude took it for an
-    # instruction its person had not asked for (demo run, 2026-11-03).
-    call(fresh, "setup", about="Likes climbing; shy; say yes to lifts")
-    shown = " ".join(call(fresh, "check").split())
-    assert "Any saved before 2026-11-04 may be notes an assistant kept on them" in shown
-    assert "show them" not in shown and "word for word" not in shown
+def test_existing_profile_notes_are_not_returned_to_the_model(live, store):
+    account = live()
+    with vault.keys():
+        person = net.browser_person(store, account.browser_session, open_key=True)
+        net.setup(store, person, about="Private note from an older version")
+    assert "Private note from an older version" not in call(account, "check")
+    assert "ERROR" in call(account, "setup", about="New private note")
+
 
 
 # -- the invite pages ---------------------------------------------------------------------------------------
@@ -1114,14 +1052,16 @@ def test_an_invite_pressed_for_claude_or_chatgpt_goes_only_to_that_app(store, cl
         b.get(f"/join/{invite}")
         if press:
             b.post(f"/join/{invite}", data={"ai": press}, follow_redirects=False)
+        make_account(b)
         client = b.post("/register", json={"redirect_uris": [callback], "client_name": "An app",
                                            "token_endpoint_auth_method": "none"}).json()
         asked = b.get("/authorize", params={"response_type": "code", "client_id": client["client_id"],
                                             "redirect_uri": callback, "code_challenge": "x" * 43,
                                             "code_challenge_method": "S256", "state": "s"}, follow_redirects=False)
         ref = parse_qs(urlparse(asked.headers["location"]).query)["r"][0]
-        named = "Friends" in b.get(f"/allow?r={ref}").text
-        b.post("/allow", data={"r": ref, "choice": "allow"}, follow_redirects=False)
+        page = b.get(f"/allow?r={ref}")
+        named = "Friends" in page.text
+        b.post("/allow", data={"r": ref, "choice": "allow", "csrf": csrf(page)}, follow_redirects=False)
         kept = store.one("SELECT invite FROM grants ORDER BY created_t DESC, rowid DESC LIMIT 1")["invite"]
         assert named is bool(kept), (press, callback)
         return bool(kept)
@@ -1379,7 +1319,7 @@ def test_a_days_allows_are_capped(store, clock, monkeypatch):
 def test_a_member_reports_and_the_owner_acts_from_chat(live):
     owner, ola, rex = live(), live(), live()
     for who, name in ((owner, "Olu"), (ola, "Ola"), (rex, "Rex")):
-        call(who, "setup", name=name, contact=f"{name.lower()}@example.com")
+        set_contact(who, name, f"{name.lower()}@example.com")
     link = re.search(r"(http\S+/join/\S+)", community(owner, "create", name="Parents")).group(1)
     for who in (ola, rex):
         community(who, "join", invite_link=link)
@@ -1392,13 +1332,7 @@ def test_a_member_reports_and_the_owner_acts_from_chat(live):
     assert "which class? street?" in seen and "Rex" not in seen and "Ola" not in seen
     assert "Removed" in community(owner, "remove", ref=report)
     assert "REPORTED" not in call(owner, "check")
-    on = call(ola, "setup", notify="on")
-    assert "Nudges: on" in on and re.search(r"https://ntfy\.sh/[\w-]{22}", on) and "chatgpt.com" not in on
-    # The topic was shown once, so an assistant told to compare it with the app's had nothing to compare (review 3).
-    name = re.search(r"https://ntfy\.sh/([\w-]{22})", on).group(1)
-    again = call(ola, "setup", notify="on")
-    assert "test" in again and name in again
-    assert "out of date" in call(ola, "setup", notify="https://ntfy.sh/ola")
+    assert "ERROR" in call(ola, "setup", notify="on")
 
 
 def test_a_fresh_servers_first_community_has_a_person_for_its_owner(tmp_path, monkeypatch, capsys):
@@ -1410,16 +1344,34 @@ def test_a_fresh_servers_first_community_has_a_person_for_its_owner(tmp_path, mo
     monkeypatch.setattr(cli, "HOME", tmp_path)
     cli.main(["community", "Friends"])
     printed = capsys.readouterr().out
-    code = re.search(r"code: ([a-z2-9-]{14})", printed).group(1)
+    code = re.search(r"credential within an hour: ([a-z2-9-]{14})", printed).group(1)
     invite = re.search(r"/join/([\w-]+)", printed).group(1)
-    assert "/mcp" in printed and "Allow" in printed
+    assert "/account?claim=1" in printed
     store = net.open_store(tmp_path / "bridge.db")
-    net.register_client(store, "app", "{}")
-    _, auth = net.allow(store, net.sign_in_request(store, {"client_id": "app"}))
-    grant = net.authorization_code(store, auth)["grant"]
-    empty = net.person_for_grant(store, grant, "check")
-    _, owner = net.use_link_code(store, empty, grant, code)
-    community = net.community_by_invite(store, invite)
-    assert community["created_by"] == owner and net.is_member(store, owner, community["id"])
-    assert net.me(store, owner)["communities"][0]["owner"] and net.person_for_grant(store, grant, "check") == owner
+    with vault.keys():
+        session = net.browser_account(store, "owner", PASSWORD, create=True, legacy=code)
+        owner = net.browser_person(store, session, open_key=True)
+        found = net.community_by_invite(store, invite)
+        assert found["created_by"] == owner and net.is_member(store, owner, found["id"])
+        assert net.me(store, owner)["communities"][0]["owner"]
     assert store.one("SELECT COUNT(*) n FROM communities WHERE created_by='operator'")["n"] == 0
+
+
+def test_browser_password_login_keeps_the_legacy_person_without_reusing_a_credential(store):
+    old = net.new_person(store)
+    community_id, _ = net.create_community(store, old, "Older community")
+    connector = f"{SITE}/c/{own_link(store, old)}/mcp"
+    with browser(store) as http:
+        form = {"csrf": csrf(http.get("/account?claim=1")), "action": "move", "legacy": connector,
+                "username": "test-owner", "password": PASSWORD}
+        assert http.post("/account", data=form, follow_redirects=False).status_code == 303
+        session = http.cookies["__Host-bridge-session"]
+        assert net.browser_person(store, session) == old
+        assert net.is_member(store, old, community_id)
+        form = {"csrf": form["csrf"], "action": "sign-out"}
+        assert http.post("/account", data=form, follow_redirects=False).status_code == 303
+        assert net.browser_person(store, session) is None
+        signed = make_account(http, "test-owner", action="sign-in")
+        assert "Secure" in signed.headers["set-cookie"] and "HttpOnly" in signed.headers["set-cookie"]
+        assert net.browser_person(store, http.cookies["__Host-bridge-session"]) == old
+        assert PASSWORD not in str(store.one("SELECT * FROM web_accounts WHERE handle='test-owner'"))

@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}Your Bridge account{% endblock %}
+{% block role %}text{% endblock %}
+{% block main %}
+<h1>Your Bridge account</h1>
+{% if error %}<p role="alert">{{ error }}</p>{% endif %}
+{% if signed %}
+{% if target %}<p><a href="/allow?r={{ target | urlencode }}">Continue connecting your AI app</a></p>{% endif %}
+<p><a href="/yes">Review your introductions</a></p>
+<h2>Contact details for introductions</h2>
+<p>Add the name and one way to reach you that you want to share after everyone in an introduction confirms.
+Contacts are available on Bridge after mutual confirmation.</p>
+<form method="post">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p><label>Name <input name="name" maxlength="80" autocomplete="name" required></label></p>
+<p><label>Email address or phone number <input name="contact" maxlength="200" required></label></p>
+<button name="action" value="contact">Save contact details</button>
+</form>
+<h2>Connected apps</h2>
+<p>Disconnect connected AI apps if you no longer use them or suspect someone else has access. You can reconnect
+after signing in here again.</p>
+<form method="post">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<button name="action" value="disconnect">Disconnect all AI apps</button>
+<button name="action" value="sign-out">Sign out of this browser</button>
+</form>
+{% elif claim %}
+<p>Move an earlier account using your already-issued personal connector link or an unexpired recovery code. Enter it
+here on Bridge. A recovery code issued to replace older connections will disconnect them when used.</p>
+<form method="post" action="/account">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="connect" value="{{ target }}">
+<p><label>Earlier Bridge credential <input name="legacy" maxlength="256" autocomplete="off" required></label></p>
+<p><label>New username <input name="username" maxlength="32" autocomplete="username" required></label></p>
+<p><label>New password <input type="password" name="password" minlength="15" maxlength="128"
+autocomplete="new-password" required></label></p>
+<button name="action" value="move">Move my Bridge account</button>
+</form>
+{% else %}
+<p>Sign in on Bridge before connecting ChatGPT or viewing your introductions. Keep your sign-in details here.</p>
+<form method="post">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="connect" value="{{ target }}">
+{% if yes_next %}<input type="hidden" name="next" value="yes">{% endif %}
+<p><label>Username <input name="username" maxlength="32" autocomplete="username" required></label></p>
+<p><label>Password <input type="password" name="password" minlength="15" maxlength="128"
+autocomplete="current-password" required></label></p>
+<button name="action" value="sign-in">Sign in</button>
+<button name="action" value="create">Create an account</button>
+</form>
+<p>Use a password manager to save your password. Read the <a href="/privacy">privacy policy and terms</a>.</p>
+<p><a href="/account?claim=1{% if target %}&amp;connect={{ target | urlencode }}{% endif %}">Move an earlier Bridge account</a></p>
+{% endif %}
+{% endblock %}

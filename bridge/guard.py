@@ -223,6 +223,19 @@ def _digits(s: str) -> str:
     return "".join(ch for ch in s if ch.isdigit())
 
 
+_RESTRICTED_LABEL = re.compile(
+    r"\b(?:password|passcode|pin|api[ -]?key|access[ -]?token|recovery[ -]?(?:code|key)|"
+    r"(bridge|one[ -]time|verification|mfa|otp)[ -]?(?:code|token)|"
+    r"(?:passport|social security|national id|driver'?s? licen[cs]e)(?: number)?|"
+    r"(?:card|routing|bank account) number|(?:my |their )?(?:diagnosis|medical record|patient id))"
+    r"\s*(?:[:=]|\bis\b|\bwas\b)\s*\S|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----", re.IGNORECASE)
+
+
+def restricted(text: str) -> bool:
+    """A backstop for labeled restricted values. The assistant must also avoid forwarding sensitive context."""
+    return bool(_RESTRICTED_LABEL.search(visible(text)))
+
+
 def identifies(text: str, name: str = "", contact: str = "") -> str | None:
     """The part of `text`, as a reader sees it, that must come out, or None."""
     read, name, contact = as_read(text), as_read(name), as_read(contact).strip()

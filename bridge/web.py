@@ -10,6 +10,7 @@ they confirm, themselves, each yes their AI recorded (PROTOCOL.md §3 rule 5): a
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 import subprocess
 from datetime import UTC, datetime
@@ -19,12 +20,13 @@ from urllib.parse import parse_qs, quote, urlparse
 from jinja2 import ChoiceLoader, Environment, FileSystemLoader, TemplateNotFound, select_autoescape
 from mcp.server.auth.provider import construct_redirect_uri
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import net
+from . import net, vault
 from .mcp_server import said
 from .store import Store
 
@@ -86,6 +88,9 @@ def create_app(store: Store, *, base_url: str, operator: str = "", claude_listin
                       autoescape=select_autoescape(["html"]), trim_blocks=True, lstrip_blocks=True)
     static = next(d / "static" for d in [*looks, here] if (d / "static").is_dir())
     base = base_url.rstrip("/")
+    secure = base.startswith("https://")
+    browser_cookie, form_cookie = ("__Host-bridge-session", "__Host-bridge-form") if secure else (
+        "bridge-session", "bridge-form")
     connector = f"{base}/mcp"
     version = _version()
     # Claude's own install link: it opens the add-connector dialog prefilled, and the person confirms. A listing in
@@ -113,6 +118,82 @@ def create_app(store: Store, *, base_url: str, operator: str = "", claude_listin
             response.set_cookie(AI, ai, max_age=86400, httponly=True, samesite="lax", secure=secure)
         else:
             response.delete_cookie(AI, httponly=True, samesite="lax", secure=secure)
+        return response
+
+    def private_page(request: Request, name: str, status: int = 200, **context) -> Response:
+        current = request.cookies.get(form_cookie, "")[:80]
+        csrf = current or secrets.token_urlsafe(32)
+        response = page(name, status, csrf=csrf, **context)
+        response.headers["Cache-Control"] = "no-store, no-transform"
+        response.headers["X-Robots-Tag"] = "noindex"
+        if not current:
+            response.set_cookie(form_cookie, csrf, secure=secure, httponly=True, samesite="lax")
+        return response
+
+    def valid_form(request: Request, form) -> bool:
+        cookie = request.cookies.get(form_cookie, "")[:80]
+        submitted = str(form.get("csrf", ""))[:80]
+        return bool(cookie and secrets.compare_digest(cookie.encode(), submitted.encode()))
+
+    async def account(request: Request) -> Response:
+        if not secure and urlparse(base).hostname not in {"localhost", "127.0.0.1", "::1"}:
+            return page("missing.html", 404)
+        browser = request.cookies.get(browser_cookie, "")[:80]
+        signed = net.browser_person(store, browser)
+        if request.method != "POST":
+            target = request.query_params.get("connect", "")[:80]
+            target = target if net.sign_in_waiting(store, target) else ""
+            return private_page(request, "account.html", signed=bool(signed), target=target,
+                                claim=request.query_params.get("claim") == "1",
+                                yes_next=request.query_params.get("next") == "yes")
+        form = await request.form(max_fields=8, max_part_size=4096)
+        if not valid_form(request, form):
+            return private_page(request, "account.html", 403, error="Reload the page and try again.")
+        action = form.get("action")
+        target = str(form.get("connect", ""))[:80]
+        target = target if net.sign_in_waiting(store, target) else ""
+        yes_next = form.get("next") == "yes"
+        if action == "sign-out":
+            await run_in_threadpool(net.browser_sign_out, store, browser)
+            response = RedirectResponse("/account", 303)
+            response.delete_cookie(browser_cookie, secure=secure, httponly=True, samesite="lax")
+            return response
+
+        def submit() -> str | None:
+            with vault.keys():
+                if action in ("sign-in", "create", "move"):
+                    legacy = str(form.get("legacy", "")).strip() if action == "move" else ""
+                    if action == "move" and not 0 < len(legacy) <= 256:
+                        raise net.Refused("Enter your previously issued Bridge connector link or recovery code.")
+                    return net.browser_account(store, str(form.get("username", "")), str(form.get("password", "")),
+                                               create=action != "sign-in", before=browser, legacy=legacy)
+                with store.transaction():
+                    person = net.browser_person(store, browser, open_key=True)
+                    if not person:
+                        raise net.NotYours()
+                    if action == "contact":
+                        name, address = str(form.get("name", "")).strip(), str(form.get("contact", "")).strip()
+                        if not name or not net.valid_contact(address):
+                            raise net.Refused("Enter a name and one email address or phone number.")
+                        net.setup(store, person, name=name, contact=address)
+                    elif action == "disconnect":
+                        net.browser_disconnect_apps(store, person)
+                    else:
+                        raise net.NotYours()
+                return None
+
+        try:
+            secret = await run_in_threadpool(submit)
+        except net.Refused as exc:
+            return private_page(request, "account.html", 400, signed=bool(signed), target=target, yes_next=yes_next,
+                                claim=action == "move", error=str(exc))
+        except (net.NotYours, vault.Locked):
+            return private_page(request, "account.html", 403, error="Sign in again to continue.")
+        location = f"/allow?r={quote(target)}" if target else "/yes" if yes_next else "/account"
+        response = RedirectResponse(location, 303)
+        if secret:
+            response.set_cookie(browser_cookie, secret, max_age=net.BROWSER_SESSION_S, secure=secure, httponly=True,
+                                samesite="lax")
         return response
 
     async def home(request: Request) -> Response:
@@ -153,13 +234,15 @@ def create_app(store: Store, *, base_url: str, operator: str = "", claude_listin
         return remember(page("connect.html", community=community, ai=ai, link=link), community["code"], ai)
 
     async def allow(request: Request) -> Response:
-        """An app's sign-in: one button. The page names the app, where it sends the person back, and the community
-        the invite page remembered; it asks for nothing and knows nobody."""
+        """Show the OAuth app and any invite before it can connect to the signed-in browser account."""
         form = await request.form() if request.method == "POST" else {}
         ref = form.get("r") or request.query_params.get("r", "")
         waiting = net.sign_in_waiting(store, ref) if ref else None
         if waiting is None:
             return page("expired.html", 400)
+        require_account = any(_their_app(app, waiting["redirect_uri"]) for app in AIS)
+        browser = request.cookies.get(browser_cookie, "")[:80]
+        signed = bool(net.browser_person(store, browser))
         invite = request.cookies.get(INVITE, "")[:40]
         if not _their_app(request.cookies.get(AI, ""), waiting["redirect_uri"]):
             invite = ""
@@ -167,18 +250,24 @@ def create_app(store: Store, *, base_url: str, operator: str = "", claude_listin
             info = json.loads(net.client(store, waiting["client_id"]) or "{}")
             # Its name opens with the code the invite page left: the server keeps it only locked.
             community = net.community_by_invite(store, invite) if invite else None
-            response = page("allow.html", ref=ref, app=(info.get("client_name") or "An app")[:60],
-                            host=urlparse(waiting["redirect_uri"]).hostname or "",
-                            community=community, small=bool(community) and net.small(store, community["id"]))
-            response.headers["Cache-Control"] = "no-store, no-transform"
-            return response
+            return private_page(request, "allow.html", ref=ref, app=(info.get("client_name") or "An app")[:60],
+                                host=urlparse(waiting["redirect_uri"]).hostname or "", signed=signed,
+                                require_account=require_account, community=community,
+                                small=bool(community) and net.small(store, community["id"]))
         if form.get("choice") != "allow":
             gone = net.deny(store, ref) or waiting
             return RedirectResponse(construct_redirect_uri(gone["redirect_uri"], error="access_denied",
                                                            state=gone["state"]), status_code=303)
+        if (require_account or signed) and not (signed and valid_form(request, form)):
+            return RedirectResponse(f"/allow?r={quote(ref)}" if signed else f"/account?connect={quote(ref)}", 303)
+
+        def authorize():
+            with vault.keys():
+                return net.allow(store, ref, invite, browser=browser if signed else "")
+
         try:
-            allowed = net.allow(store, ref, invite)
-        except net.Refused:
+            allowed = await run_in_threadpool(authorize)
+        except (net.Refused, vault.Locked):
             return page("busy.html", 429)
         if allowed is None:
             return page("expired.html", 400)
@@ -207,25 +296,36 @@ def create_app(store: Store, *, base_url: str, operator: str = "", claude_listin
         return datetime.fromtimestamp(t, UTC).strftime("%-d %b %Y, %H:%M UTC")
 
     async def yes(request: Request) -> Response:
-        """A person's yes page: each yes their AI recorded, which they confirm or take back here themselves. Known only
-        by its link, and nothing a GET does changes anything: chat apps fetch links to preview them. Member text goes
-        through said(), as everywhere else, in case an AI reads the page."""
-        link = request.path_params["link"][:80]
-        if request.method == "POST":
-            form = await request.form()
-            act = {"confirm": net.confirmYes, "take_back": net.revokeYes}.get(str(form.get("action", "")))
-            yes_id = str(form.get("yes", ""))[:20]
-            try:
-                done = act(store, link, yes_id) if act else ""
-            except net.NotYours:
-                return page("missing.html", 404)
-            # Back to the page by GET, so a reload asks nothing again.
-            return RedirectResponse(f"/yes/{link}?done={quote(done)}#{quote(yes_id)}", status_code=303)
-        yeses = net.yesPage(store, link)
-        if yeses is None:
+        """The signed-in member's own introductions. GET only displays them."""
+        browser = request.cookies.get(browser_cookie, "")[:80]
+        if not net.browser_person(store, browser):
+            return RedirectResponse("/account?next=yes", status_code=303)
+        form = await request.form() if request.method == "POST" else None
+        if form is not None and not valid_form(request, form):
+            return page("missing.html", 403)
+        yes_id = str(form.get("yes", ""))[:20] if form is not None else ""
+
+        def check():
+            with vault.keys():
+                person = net.browser_person(store, browser, open_key=True)
+                if not person:
+                    raise net.NotYours()
+                if form is None:
+                    return net.browser_yeses(store, person)
+                act = {"confirm": net.confirmYes, "take_back": net.revokeYes}.get(str(form.get("action", "")))
+                link = net.yesLink(store, person)
+                if not act or not link:
+                    raise net.NotYours()
+                return act(store, link, yes_id)
+
+        try:
+            result = await run_in_threadpool(check)
+        except (net.NotYours, vault.Locked):
             return page("missing.html", 404)
+        if form is not None:
+            return RedirectResponse(f"/yes?done={quote(result)}#{quote(yes_id)}", status_code=303)
         shown = []
-        for y in yeses:
+        for y in result:
             s = y["shown"]
             shown.append({"id": y["id"], "state": y["state"], "said": when(y["created_t"]), "until": when(y["until_t"]),
                           "needs": [{"by": n.get("by", ""), "text": said(n.get("text", "")),
@@ -235,13 +335,10 @@ def create_app(store: Store, *, base_url: str, operator: str = "", claude_listin
                           "last": [{"from": m.get("from", ""), "text": said(m.get("text", ""))}
                                    for m in s.get("last", [])],
                           "name": said(s["name"], label=False) if s.get("name") else "",
-                          "contact": said(s["contact"], label=False) if s.get("contact") else ""})
-        response = page("yes.html", yeses=shown, done=request.query_params.get("done", "")[:20],
-                        days=net.YES_WAITS_S // 86400)
-        # Kept by nobody on the way, and found by no search engine.
-        response.headers["Cache-Control"] = "no-store, no-transform"
-        response.headers["X-Robots-Tag"] = "noindex"
-        return response
+                          "contact": said(s["contact"], label=False) if s.get("contact") else "",
+                          "contacts": y.get("contacts", [])})
+        return private_page(request, "yes.html", yeses=shown, done=request.query_params.get("done", "")[:20],
+                            days=net.YES_WAITS_S // 86400)
 
     async def missing(request: Request, exc: Exception) -> Response:
         return page("missing.html", 404)
@@ -251,8 +348,9 @@ def create_app(store: Store, *, base_url: str, operator: str = "", claude_listin
            Route("/.well-known/openai-apps-challenge", challenge),
            Route("/favicon.ico", favicon), Mount("/static", _Kept(directory=static)),
            Route("/allow", allow, methods=["GET", "POST"]),
+           Route("/account", account, methods=["GET", "POST"]),
            Route("/join/{invite}", join, methods=["GET", "POST"]),
-           Route("/yes/{link}", yes, methods=["GET", "POST"])]
+           Route("/yes", yes, methods=["GET", "POST"]), Route("/yes/{link}", yes)]
     if site:
         from .site import SiteFiles
         routes = [*own, Mount("/", app=SiteFiles(Path(site)))]

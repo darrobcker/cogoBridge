@@ -11,6 +11,7 @@ can act on) or `NotYours` (which says nothing about whether the thing exists).
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
@@ -145,23 +146,29 @@ def _unidentifying(store: Store, person_id: str, text: str) -> None:
     hit = guard.identifies(text, me["name"], me["contact"])
     if hit and hit.lower() in guard.name_words(me["name"]):
         # Someone named Sunday or Park could not tell why a weekday or a place was refused (audit).
-        raise Refused(f"that would identify someone: {hit!r} is your person's own name. If here it is a word, a "
+        raise Refused("that would identify someone: the text includes your person's own name. If here it is a word, a "
                       "day or a place and not them, write it another way; otherwise describe instead.")
-    if hit:
-        raise Refused(f"that would identify someone, gives a way to reach them, or is a card or ID number "
-                      f"({hit!r}). Names, contacts and links stay out until both people say yes, and ID numbers and "
-                      "payment details always do; describe instead.")
+    if hit or guard.restricted(text):
+        raise Refused("that would identify someone, give a way to reach them, or include restricted data. Keep names, "
+                      "contacts, links, passwords, codes, medical details, payment details and ID numbers out of "
+                      "messages. Say what you need without the sensitive detail.")
 
 
 def _community_name(raw: str) -> str:
     """Every member and the invite page see it before any deal, so it carries no contact (rule 1); its owner's own
     name may stay, since that is how friends find a community of theirs."""
     name = _text(raw, "the name", 120)
-    hit = guard.identifies(name)
-    if hit:
-        raise Refused(f"a community's name is shown to every member and on its invite page, so it cannot carry a "
-                      f"contact or a link ({hit!r}); name it for what it is")
+    if guard.identifies(name) or guard.restricted(name):
+        raise Refused("a community's name is shown to every member and on its invite page, so it cannot carry a "
+                      "contact, a link or restricted data; name it for what it is")
     return name
+
+
+def valid_contact(value: str) -> bool:
+    if len(value) > MAX_CONTACT or guard.restricted(value):
+        return False
+    return bool(re.fullmatch(r"[^\s<>@]+@[^\s<>@.]+(?:\.[^\s<>@.]+)+", value) or (
+        re.fullmatch(r"\+?[0-9() .-]+", value) and 7 <= sum(c.isdigit() for c in value) <= 15))
 
 
 def alive(store: Store, person_id: str) -> bool:
@@ -280,12 +287,12 @@ def _locked_out(store: Store, person_id: str, *, besides: tuple[str, str]) -> bo
     return bool(store.one("SELECT 1 FROM grants WHERE person_id=? AND revoked_t IS NULL AND person_key<>'' AND "
                           "id<>?", person_id, row if table == "grants" else "")
                 or store.one("SELECT 1 FROM connectors WHERE person_id=? AND revoked_t IS NULL AND person_key<>'' "
-                             "AND secret_hash<>?", person_id, row if table == "connectors" else ""))
+                             "AND secret_hash<>?", person_id, row if table == "connectors" else "")
+                or store.one("SELECT 1 FROM web_accounts WHERE person_id=?", person_id))
 
 
 LOCKED = ("this connection cannot open your person's Bridge: it is locked under the keys their other connections "
-          "hold. In the app where Bridge still works for them, ask for a code for another app (`setup` with "
-          "another_app) and pass it here as `setup` with code; this connection then holds the key too.")
+          "hold. Ask them to sign in at Bridge in their browser and reconnect the app there.")
 
 
 # -- people ----------------------------------------------------------------------------------------
@@ -544,7 +551,139 @@ def sign_in_waiting(store: Store, request: str) -> dict | None:
     return json.loads(row["data"]) if row else None
 
 
-def allow(store: Store, request: str, invite: str = "") -> tuple[dict, str] | None:
+BROWSER = "bridge-browser"
+BROWSER_SESSION_S = 30 * 86400
+_HANDLE = re.compile(r"[a-z][a-z0-9_-]{2,31}\Z")
+_BROWSER_LOGIN = "That username and password did not open a Bridge account."
+
+
+def _browser_attempt(store: Store, subject: str, limit: int) -> bool:
+    with store.transaction():
+        bucket = int(store.now()) // 900
+        store.exec("DELETE FROM web_attempts WHERE bucket < ?", bucket - 1)
+        return store.exec(
+            "INSERT INTO web_attempts(bucket, subject, attempts) VALUES (?,?,1) "
+            "ON CONFLICT(bucket, subject) DO UPDATE SET attempts=attempts+1 WHERE attempts<?",
+            bucket, subject, limit,
+        ).rowcount > 0
+
+
+def _browser_session(store: Store, person: str, private: bytes, before: str) -> str:
+    _acting(store, person)
+    if before and (row := _live_token(store, before, BROWSER)):
+        _end_grants(store, "id=?", row["grant_id"])
+    secret, grant = secrets.token_urlsafe(32), _new_id(store, "grants", "k", 16)
+    wrapped = vault.lock(vault.from_secret(secret, BROWSER), private, "person key")
+    store.exec("INSERT INTO grants(id, client_id, person_id, created_t, person_key) VALUES (?,?,?,?,?)",
+               grant, BROWSER, person, store.now(), wrapped)
+    return _token(store, BROWSER, grant_id=grant, token=secret, expires_t=store.now() + BROWSER_SESSION_S)
+
+
+def browser_account(store: Store, handle: str, password: str, *, create: bool, before: str = "",
+                    legacy: str = "") -> str:
+    """First-party sign-in. A password opens the same account key that an authorized OAuth grant holds."""
+    handle = handle.strip().lower()
+    if not _HANDLE.fullmatch(handle) or not 15 <= len(password) <= 128:
+        raise Refused("Use a username with 3–32 lowercase letters, numbers, hyphens or underscores, starting with a "
+                      "letter, and a password of 15–128 characters." if create else _BROWSER_LOGIN)
+    row = store.one("SELECT * FROM web_accounts WHERE handle=?", handle)
+    if (not _browser_attempt(store, "registration" if create else "login", 90 if create else 300)
+            or (row and not create and not _browser_attempt(store, f"account {row['person_id']}", 12))):
+        raise Refused("Too many sign-in attempts. Try again in 15 minutes.")
+    salt = vault.new_key() if create or not row else vault.decode(row["salt"])
+    try:
+        key = vault.from_password(password, salt)
+    except vault.PasswordBusy as exc:
+        raise Refused("Bridge is busy. Try again in a moment.") from exc
+    if create:
+        with store.transaction():
+            if store.one("SELECT 1 FROM web_accounts WHERE handle=?", handle):
+                raise Refused("Choose a different username.")
+            if legacy:
+                person, private = _claim_legacy_account(store, legacy)
+            else:
+                if _today(store, "uninvited") >= UNINVITED_PER_DAY:
+                    raise Refused("Bridge is taking no more new accounts today. Try again tomorrow.")
+                _count(store, "uninvited")
+                person = new_person(store)
+                private = vault.key(person)
+            store.exec("INSERT INTO web_accounts VALUES (?,?,?,?)", handle, person, vault.encode(salt),
+                       vault.lock(key, private, "browser account key"))
+            return _browser_session(store, person, private, before)
+    try:
+        private = vault.unlock(key, row["person_key"] if row else "", "browser account key")
+    except vault.Locked as exc:
+        raise Refused(_BROWSER_LOGIN) from exc
+    with store.transaction():
+        return _browser_session(store, row["person_id"], private, before)
+
+
+def _claim_legacy_account(store: Store, credential: str) -> tuple[str, bytes]:
+    """Only previously issued credentials that already open the old private key may establish browser access."""
+    invalid = Refused("That earlier Bridge credential did not open an account available to move.")
+    path = urlparse(credential).path if credential.startswith(("https://", "http://")) else ""
+    connector = re.fullmatch(r"/c/([\w-]{20,128})/mcp/?", path)
+    replace = False
+    if connector:
+        secret = connector[1]
+        row = store.one("SELECT person_id, person_key FROM connectors WHERE secret_hash=? AND revoked_t IS NULL",
+                        _hash(secret))
+        if not row:
+            raise invalid
+        key = vault.from_secret(secret, "connector")
+    else:
+        if not re.fullmatch(r"[a-z2-9]{4}(?:-[a-z2-9]{4}){2}", credential, re.IGNORECASE):
+            raise invalid
+        row = store.one("SELECT * FROM link_codes WHERE hash=? AND used_t IS NULL AND created_t>?",
+                        _code_hash(credential), store.now() - LINK_CODE_S)
+        if not row or not row["person_key"]:
+            raise invalid
+        key = vault.from_code(credential.lower().replace("-", ""), "link code", row["person_id"])
+        replace = bool(row["replace"])
+    person = row["person_id"]
+    if not store.one("SELECT 1 FROM people WHERE id=? AND deleted_t IS NULL", person) or store.one(
+            "SELECT 1 FROM web_accounts WHERE person_id=?", person):
+        raise invalid
+    try:
+        private = vault.unlock(key, row["person_key"], "person key")
+    except vault.Locked as exc:
+        raise invalid from exc
+    store.exec("DELETE FROM link_codes WHERE person_id=?", person)
+    if replace:
+        _end_grants(store, "person_id=?", person)
+        store.exec("UPDATE connectors SET revoked_t=? WHERE person_id=? AND revoked_t IS NULL", store.now(), person)
+    return person, private
+
+
+def browser_person(store: Store, secret: str, *, open_key: bool = False) -> str | None:
+    if not secret or not (row := _live_token(store, secret, BROWSER)):
+        return None
+    grant = store.one("SELECT g.person_id, g.person_key FROM grants g JOIN people p ON p.id=g.person_id "
+                      "WHERE g.id=? AND g.client_id=? AND g.revoked_t IS NULL AND p.deleted_t IS NULL",
+                      row["grant_id"], BROWSER)
+    if not grant:
+        return None
+    if open_key:
+        vault.hold(grant["person_id"], vault.unlock(vault.from_secret(secret, BROWSER),
+                                                  grant["person_key"], "person key"))
+    return grant["person_id"]
+
+
+def browser_sign_out(store: Store, secret: str) -> None:
+    with store.transaction():
+        if row := _live_token(store, secret, BROWSER):
+            _end_grants(store, "id=?", row["grant_id"])
+
+
+def browser_disconnect_apps(store: Store, person: str) -> None:
+    with store.transaction():
+        _acting(store, person)
+        _end_grants(store, "person_id=? AND client_id<>?", person, BROWSER)
+        store.exec("UPDATE connectors SET revoked_t=? WHERE person_id=? AND revoked_t IS NULL", store.now(), person)
+        store.exec("DELETE FROM link_codes WHERE person_id=?", person)
+
+
+def allow(store: Store, request: str, invite: str = "", *, browser: str = "") -> tuple[dict, str] | None:
     """Allow pressed: a new connection, and an authorization code for its app. `invite` is the code the invite page
     left in this browser; only a community's current one is kept. It makes nobody: the connection's first tool call
     does (One door)."""
@@ -552,6 +691,9 @@ def allow(store: Store, request: str, invite: str = "") -> tuple[dict, str] | No
     with store.transaction():
         row = _live_token(store, request, "request")
         if not row:
+            return None
+        person = browser_person(store, browser, open_key=True) if browser else None
+        if browser and not person:
             return None
         # One registration can sign in without end, and a connection that made nobody is kept a month (review).
         if _today(store, "allows") >= ALLOWS_PER_DAY:
@@ -565,6 +707,9 @@ def allow(store: Store, request: str, invite: str = "") -> tuple[dict, str] | No
         # The community's key goes on with the code, locked under it, until the app trades it for its tokens.
         kept = {**data, "invite_key": vault.lock(vault.from_secret(code, "code"), found["key"], "invite key")} \
             if found else data
+        if person:
+            kept["browser_person"] = person
+            kept["browser_key"] = vault.lock(vault.from_secret(code, "code"), vault.key(person), "person key")
         return data, _token(store, "code", grant_id=grant, data=kept, expires_t=store.now() + AUTH_CODE_S, token=code)
 
 
@@ -608,6 +753,19 @@ def exchange_code(store: Store, code: str) -> tuple[str, str] | None:
             community = vault.unlock(vault.from_secret(code, "code"), data["invite_key"], "invite key")
             store.exec("UPDATE grants SET invite_key=? WHERE id=?", vault.lock(connection, community, "invite key"),
                        row["grant_id"])
+        if person := data.get("browser_person"):
+            if not store.one("SELECT 1 FROM web_accounts WHERE person_id=?", person):
+                return None
+            private = vault.unlock(vault.from_secret(code, "code"), data["browser_key"], "person key")
+            store.exec("UPDATE grants SET person_id=?, person_key=? WHERE id=?",
+                       person, vault.lock(connection, private, "person key"), row["grant_id"])
+            if data.get("invite_key"):
+                found = store.one("SELECT c.id FROM communities c JOIN grants g ON c.invite_hash=g.invite WHERE g.id=?",
+                                  row["grant_id"])
+                if found:
+                    with vault.keys(), contextlib.suppress(Refused):
+                        vault.hold(person, private)
+                        join(store, person, found["id"], key=community)
         return (_access_token(store, row["grant_id"], scopes, connection),
                 _token(store, "refresh", grant_id=row["grant_id"], data={"scopes": scopes}, token=refresh))
 
@@ -782,6 +940,8 @@ def link_code(store: Store, person_id: str, *, replace: bool) -> str:
     private = vault.key_or_none(person_id)
     with store.transaction():
         _acting(store, person_id)
+        if store.one("SELECT 1 FROM web_accounts WHERE person_id=?", person_id):
+            raise Refused("Manage this account’s connections on Bridge’s website.")
         store.exec("DELETE FROM link_codes WHERE person_id=? AND used_t IS NULL", person_id)
         store.exec("INSERT INTO link_codes(hash, person_id, replace, created_t, person_key) VALUES (?,?,?,?,?)",
                    _code_hash(raw), person_id, int(replace), store.now(),
@@ -807,6 +967,8 @@ def use_link_code(store: Store, person_id: str, grant_id: str, code: str, token:
         if not row or row["deleted_t"] is not None:
             raise dead
         target = row["person_id"]
+        if store.one("SELECT 1 FROM web_accounts WHERE person_id=?", target):
+            raise dead
         typed = "".join(ch for ch in code.lower() if ch in _ALPHABET)
         theirs = vault.unlock(vault.from_code(typed, "link code", target), row["person_key"], "person key") \
             if row["person_key"] else None
@@ -892,6 +1054,8 @@ def forget_me(store: Store, person_id: str, confirm: str) -> None:
         store.exec("UPDATE connectors SET revoked_t=COALESCE(revoked_t, ?) WHERE person_id=?", now, person_id)
         _end_grants(store, "person_id=?", person_id)
         store.exec("DELETE FROM link_codes WHERE person_id=?", person_id)
+        store.exec("DELETE FROM web_accounts WHERE person_id=?", person_id)
+        store.exec("DELETE FROM web_attempts WHERE subject=?", f"account {person_id}")
         store.exec("DELETE FROM passes WHERE person_id=?", person_id)
         store.exec("UPDATE reports SET closed_t=COALESCE(closed_t, ?) WHERE reporter_id=? OR reported_id=?",
                    now, person_id, person_id)
@@ -1620,8 +1784,8 @@ def _agree(store: Store, person_id: str, conversation_id: str, *, revision: int 
         _as_seen(store, conv, person_id, revision, "recorded")
         mine = store.one("SELECT name, contact FROM people WHERE id=?", person_id)
         if not mine["name"] or not mine["contact"]:
-            raise Refused("first set their name and how to reach them (an email or a phone number) with "
-                          "`setup`: a deal hands both to the other person")
+            raise Refused("first set the name and contact you want to share in your signed-in Bridge account. "
+                          "Open Bridge account settings on the website.")
         if _holds_yes(next(p for p in people if p["person_id"] == person_id), signature):
             return ALREADY
         waiting = _waiting(store, person_id, conv["id"], signature)
@@ -1899,9 +2063,27 @@ def yesPage(store: Store, link: str) -> list[dict] | None:
                 shown = json.loads(vault.unlock_text(key, yes["shown"], "yes shown") or "{}")
             except (vault.Locked, ValueError):
                 shown = {}
-            out.append({"id": yes["id"], "state": _yesState(store, yes), "created_t": yes["created_t"],
+            out.append({"id": yes["id"], "conversation": yes["conversation_id"],
+                        "state": _yesState(store, yes), "created_t": yes["created_t"],
                         "until_t": yes["created_t"] + YES_WAITS_S, "shown": shown})
     return out
+
+
+def browser_yeses(store: Store, person: str) -> list[dict]:
+    """Read the signed-in person's consents and the contacts still available from their confirmed introductions."""
+    link = yesLink(store, person)
+    if not link:
+        return []
+    with store.transaction():
+        yeses = yesPage(store, link) or []
+        deal_contacts = {
+            deal["id"]: [other for other in deal.get("everyone", [deal.get("them")]) if other]
+            for deal in inbox(store, person)["conversations"] if deal["deal"]
+        }
+        for yes in yeses:
+            if yes["state"] == Y_DEAL:
+                yes["contacts"] = deal_contacts.get(yes["conversation"], [])
+    return yeses
 
 
 def _no_race(store: Store, conv, need_id: str, one_more: bool = False, waiting: bool = False) -> None:
@@ -2291,6 +2473,9 @@ def sweep(store: Store) -> None:
         # Sign-in: expired steps; connections that made nobody once their app has stopped renewing them, which is
         # when their last access token has expired; apps' registrations no connection has held for half a year;
         # spent codes; and counts from before yesterday. A day each, for the last two, turned a review away (test).
+        store.exec("UPDATE grants SET revoked_t=?, person_key='' WHERE client_id=? AND revoked_t IS NULL AND "
+                   "NOT EXISTS (SELECT 1 FROM tokens t WHERE t.grant_id=grants.id AND t.kind=? AND t.expires_t>?)",
+                   now, BROWSER, BROWSER, now)
         store.exec("DELETE FROM tokens WHERE expires_t < ?", now)
         unused = ("SELECT id FROM grants WHERE person_id='' AND created_t < ? AND NOT EXISTS "
                   "(SELECT 1 FROM tokens t WHERE t.grant_id=grants.id AND t.kind='access')")

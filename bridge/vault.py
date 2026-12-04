@@ -18,6 +18,7 @@ import functools
 import hashlib
 import hmac
 import os
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -87,6 +88,21 @@ def from_secret(secret: str, purpose: str) -> bytes:
 
 
 SCRYPT_N = 2 ** 14      # about 16 MB and a few hundredths of a second for each code
+_PASSWORD_WORK = threading.BoundedSemaphore(2)
+
+
+class PasswordBusy(Exception):
+    """The process is already doing its maximum concurrent password work."""
+
+
+def from_password(password: str, salt: bytes) -> bytes:
+    """Derive a browser account key. Never cache the password or the result."""
+    if not _PASSWORD_WORK.acquire(blocking=False):
+        raise PasswordBusy()
+    try:
+        return Scrypt(salt=salt, length=32, n=2 ** 17, r=8, p=1).derive(password.encode())
+    finally:
+        _PASSWORD_WORK.release()
 
 
 @functools.lru_cache(maxsize=512)

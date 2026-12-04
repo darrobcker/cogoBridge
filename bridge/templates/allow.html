@@ -14,16 +14,20 @@ to your own AI app.{% if community %} You will join <strong>{{ community.name }}
 <li>Fewer than ten people have ever joined {{ community.name }}, so whoever is in it may well guess who wrote a
 need.</li>
 {% endif %}
-<li>Your name and contact go only after you confirm a yes yourself, on a page here. Your AI account must be yours
-alone: anyone who uses it can act as you, and can open the link your AI gives you to confirm.</li>
+<li>Your name and contact are shared only after you confirm an introduction in your signed-in Bridge account.</li>
 </ul>
 <p>Next: open a new chat there and say &ldquo;On Bridge, find me someone to &hellip;&rdquo;</p>
 <form method="post">
 <input type="hidden" name="r" value="{{ ref }}">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{% if not require_account or signed %}
 <button type="submit" name="choice" value="allow">Allow</button>
+{% else %}
+<a href="/account?connect={{ ref | urlencode }}">Sign in to Bridge to continue</a>
+{% endif %}
 <button type="submit" name="choice" value="deny">Cancel</button>
 </form>
-<p class="muted">Nothing to fill in: no email, no password. Allow makes a new account for this app. Already use
-Bridge in another app? Allow anyway, then ask your AI there for a Bridge code and give it to your AI here.
-&middot; <a href="/privacy">Who sees what</a></p>
+<p class="muted">{% if require_account %}Allow connects this app to the Bridge account in this browser.
+<a href="/account?connect={{ ref | urlencode }}">Manage your account</a>.{% else %}Allow opens a new connection for
+this app.{% endif %} <a href="/privacy">Who sees what</a></p>
 {% endblock %}
