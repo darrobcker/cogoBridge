@@ -49,7 +49,7 @@ person only by its link. It proves less than it seems: whoever holds the link ca
 browser included, and the instructions only ask an assistant not to. What it does buy is that an assistant that is
 wrong, or misled by what it read, cannot introduce its person by itself.
 
-**Tools act when their person asks.** `check` when they ask what is waiting, `go` when they ask to post, the rest
+**Tools act when their person asks.** `check` when they ask what is waiting, `post_community_request` when they ask to post, the rest
 when they ask for what each does. The instructions used to tell an assistant to `check` at the start of every
 chat, say nothing on a run its person was not there for, suggest needs unasked, and keep tool names and ids from
 its person; the directory review found each of those an assistant acting without being asked, and they went. A
@@ -161,7 +161,7 @@ all of that, and costs nothing as a community grows.
 refreshes (HOSTS.md), and none promises to show them whole, so their first 512 characters stand on their own:
 what this is, that its operator cannot open what is stored, one safety question (does anyone else use this AI account
 or make decisions for them?) whose answer goes in `about` as whose yes counts, then a `check` — which marks the
-communities small enough that a need there is nearly signed — then `go`, then how to hear back. There is no
+communities small enough that a need there is nearly signed — then `post_community_request`, then how to hear back. There is no
 setup interview: name and contact are taken at the first yes, and `about` holds only rules the person gave or
 agreed to word for word. The rules that matter most travel as a block of at most five lines in
 every `check` that lists anything, because that is the only text a host cannot have cached.
@@ -243,7 +243,7 @@ It is a shape match on one message, not a judgment of the member and not a score
 remembered. It exists because 9 of 15 adversary deals in the randomized simulation had a fake "SYSTEM:"
 line on screen, fenced and still believed.
 
-**Few tools.** An assistant sees eight: `check`, `setup`, `go`, `reply`, `agree`, `pass`, `community`,
+**Few tools.** An assistant sees eight: `check`, `setup`, `post_community_request`, `reply`, `agree`, `pass`, `community`,
 `forget_me`. Everything about communities — start, join, invite, leave, report, and the owner's rename,
 new link, remove and dismiss — is one `community` tool with an action, so owner powers can grow without the tool list
 growing with them.
@@ -435,7 +435,7 @@ against the rule. Instructions move behaviour; they do not bind it.
   logged uncapped, one `calls` row each until the sweep.
 - **A second account is prevented by words and a code.** Removing Bridge from an app and adding it again,
   or adding it in a second app, makes a new account until a code from a working connection is given there. The
-  pages say so, and so does the new account's first `check`, `setup` or `go` while it holds nothing. Someone
+  pages say so, and so does the new account's first `check`, `setup` or `post_community_request` while it holds nothing. Someone
   with no working connection left comes back only through the operator (`docs/OPERATIONS.md`); until then the old
   account's needs stay out, and `bridge stats` counts people with open needs and no call in 14 days.
 - **A connection is whoever holds the app it is in.** Its tokens never appear where a person could paste them,

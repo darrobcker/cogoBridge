@@ -36,8 +36,8 @@ def instructions(operator: str = "") -> str:
     runs = (f"{operator} runs this server and keeps what members write locked: it cannot open what is stored."
             if operator else "Whoever runs this server keeps what members write locked: it cannot open what is stored.")
     return f"""Bridge. Consent rules first:
-1. Act only when your person asks, in this chat: `check` when they ask what's waiting; `go` when they ask to post,
-after showing them the exact text and where it goes; the other tools when they ask for what each does.
+1. Act only when your person asks in this chat: `check` for what's waiting and `post_community_request` when they
+ask to post, after they approve the text and destination. Other tools run when asked for what each does.
 2. `agree` shares nothing by itself. It returns a link to your person's yes page on Bridge: give it to them to open
 themselves, and never open it or press anything on it for them. Their name and contact go to the others only after
 they confirm there and everyone in the conversation has. The same page lists every yes they gave and takes any back.
@@ -134,6 +134,9 @@ class _Server(MCPServer):
         if name == "setup" and arguments:
             raise ToolError("Manage sign-in, contact details and connected apps on Bridge’s website. "
                             "Refresh Bridge’s tools in your app.")
+        # Existing installs can still call the old name until they refresh their tool list.
+        if name == "go":
+            name = "post_community_request"
         if name in {t.name for t in await self.list_tools()}:
             return await super().call_tool(name, arguments, context)
         refresh = stale(self.host(context))
@@ -520,8 +523,9 @@ def create_mcp(store: Store, *, base_url: str, operator: str = "", version: str 
     # OpenAI's scan). Open world: what reaches other people's assistants, or ntfy.
     def tool(title: str, name: str | None = None, read_only: bool = False, destructive: bool = False,
              open_world: bool = False):
-        return mcp.tool(name=name, annotations=ToolAnnotations(title=title, readOnlyHint=read_only,
-                                                               destructiveHint=destructive, openWorldHint=open_world))
+        return mcp.tool(name=name, title=title, annotations=ToolAnnotations(title=title, readOnlyHint=read_only,
+                                                                            destructiveHint=destructive,
+                                                                            openWorldHint=open_world))
 
     @tool("See what's waiting for me", read_only=True)
     @_refusals
@@ -548,7 +552,8 @@ def create_mcp(store: Store, *, base_url: str, operator: str = "", version: str 
 
     @tool("Post a request to a Bridge community", destructive=True, open_world=True)
     @_refusals
-    def go(text: str, community_id: str = "", people: int = 1, days: float = 7, ctx: Context = None) -> str:
+    def post_community_request(text: str, community_id: str = "", people: int = 1, days: float = 7,
+                               ctx: Context = None) -> str:
         """Posts a need — what the person is looking for, or could offer — when they ask to post. It carries no
         name, but every member of each community it goes to can read it, and its details (an age, a job, a street, a
         school) can identify them. Show the exact text and the named destination for approval before posting.

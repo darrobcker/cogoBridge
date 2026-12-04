@@ -25,7 +25,8 @@ from bridge import mcp_server, net, vault, web
 from bridge.app import create_app
 from bridge.mcp_server import create_mcp
 
-OPERATIONS = {"check", "setup", "go", "reply", "agree", "pass", "community", "forget_me"}   # PROTOCOL.md §4
+POST_REQUEST = "post_community_request"
+OPERATIONS = {"check", "setup", POST_REQUEST, "reply", "agree", "pass", "community", "forget_me"}   # PROTOCOL.md §4
 SITE = "https://bridge.test"
 CALLBACK = "https://app.test/callback"
 SECRET = "whsec_" + "A" * 32
@@ -183,9 +184,9 @@ def test_post_requires_one_named_destination_when_there_are_several(live):
     ola = live()
     group = re.search(r"\[(g-[a-z2-9]+)\]", community(ola, "create", name="Climbers")).group(1)
     text = "a climbing partner for weekday evenings"
-    assert "Choose one community" in call(ola, "go", text=text)
+    assert "Choose one community" in call(ola, POST_REQUEST, text=text)
     assert text not in call(ola, "check")
-    assert "Posted" in call(ola, "go", text=text, community_id=group)
+    assert "Posted" in call(ola, POST_REQUEST, text=text, community_id=group)
 
 
 def test_two_friends_make_an_introduction_through_chat_and_bridge(live):
@@ -194,7 +195,8 @@ def test_two_friends_make_an_introduction_through_chat_and_bridge(live):
     assert "Friends" in call(ola, "check")
     set_contact(ola, "Ola Mensah", "ola@example.com")
     set_contact(rae, "Rae Iwuchukwu", "+44 7700 900123")
-    need = re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text="A climbing partner for weekday evenings")).group(1)
+    posted = call(ola, POST_REQUEST, text="A climbing partner for weekday evenings")
+    need = re.search(r"\[(n-[^\]]+)\]", posted).group(1)
     assert need in call(rae, "check") and "Ola" not in call(rae, "check")
     sent = call(rae, "reply", to=need, text="My person climbs weekly. Tuesdays?", agree=True)
     conversation = re.search(r"\[(c-[^\]]+)\]", sent).group(1)
@@ -224,8 +226,8 @@ def test_three_people_pieced_together_make_one_deal_in_chat(live):
     for who, name, contact in ((ola, "Ola Mensah", "ola@example.com"), (rae, "Rae Iwuchukwu", "+44 7700 900123"),
                                (sam, "Sam Lee", "sam@example.com")):
         set_contact(who, name, contact)
-    climb = re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text="A climbing partner at the sea cliffs")).group(1)
-    lift = re.search(r"\[(n-[^\]]+)\]", call(rae, "go", text="A lift to the coast on Saturday")).group(1)
+    climb = re.search(r"\[(n-[^\]]+)\]", call(ola, POST_REQUEST, text="A climbing partner at the sea cliffs")).group(1)
+    lift = re.search(r"\[(n-[^\]]+)\]", call(rae, POST_REQUEST, text="A lift to the coast on Saturday")).group(1)
     sent = call(sam, "reply", to=f"{climb}, {lift}", text="I drive there Saturdays and climb: one trip for all?")
     conversation = re.search(r"\[(c-[^\]]+)\]", sent).group(1)
     seen = call(ola, "check")
@@ -293,14 +295,14 @@ def test_communities_from_chat(live, store):
     assert "first use of it" in invite
     assert "reaches no one" not in call(ola, "check")
     assert "(theirs: 1 other person has joined)" in call(ola, "check")  # the owner sees a count
-    sent = call(rae, "go", text="anyone for a chess game?", community_id=climbers)
+    sent = call(rae, POST_REQUEST, text="anyone for a chess game?", community_id=climbers)
     assert "small" in sent and "<<<Climbers>>>" in sent                    # and any member, that it is small
     assert "<<<Friends>>>" not in sent                                     # small too, but not sent there
     friends = store.one("SELECT id FROM communities ORDER BY rowid LIMIT 1")["id"]    # the live fixture's Friends
     for _ in range(net.SMALL):
         net.join(store, net.new_person(store), friends)
-    assert "small" not in call(rae, "go", text="anyone for a walk?", community_id=friends)
-    sent = call(rae, "go", text="anyone for a swim?", community_id=climbers)
+    assert "small" not in call(rae, POST_REQUEST, text="anyone for a walk?", community_id=friends)
+    sent = call(rae, POST_REQUEST, text="anyone for a swim?", community_id=climbers)
     assert "<<<Climbers>>>" in sent and "<<<Friends>>>" not in sent
     assert "theirs:" not in call(rae, "check")
     for action in ("new_link", "rename", "remove"):                          # owner only, and said plainly
@@ -308,7 +310,8 @@ def test_communities_from_chat(live, store):
     assert "Renamed" in community(ola, "rename", community_id=climbers, name="Boulderers")
     assert "need this new link" in community(ola, "new_link", community_id=climbers)   # the old one joins nobody
     link = re.search(r"(http\S+/join/\S+)", community(ola, "invite", community_id=climbers)).group(1)
-    need = re.search(r"\[(n-[^\]]+)\]", call(rae, "go", text="anyone for chess?", community_id=climbers)).group(1)
+    posted = call(rae, POST_REQUEST, text="anyone for chess?", community_id=climbers)
+    need = re.search(r"\[(n-[^\]]+)\]", posted).group(1)
     removed = community(ola, "remove", community_id=climbers, ref=need)
     assert f"Removed the person behind {need}" in removed and "Nobody was told" in removed
     assert "someone new" in removed and "`new_link` replaces it" in removed and "untouched" in removed
@@ -346,7 +349,7 @@ def test_pass_takes_several_ids_and_says_what_happened_to_each(live):
     ola, rae = live(), live()
     for c in (ola, rae):
         set_contact(c, "Some One", "someone@example.com")
-    needs = [re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text=f"need {i}")).group(1) for i in range(3)]
+    needs = [re.search(r"\[(n-[^\]]+)\]", call(ola, POST_REQUEST, text=f"need {i}")).group(1) for i in range(3)]
     result = call(rae, "pass", ref=f"{needs[0]}, [{needs[1]}] {needs[2]} n-nonesuch")
     assert result.count(": passed") == 3 and "n-nonesuch: not your person's" in result
     assert "NEED [" not in call(rae, "check")
@@ -377,7 +380,7 @@ def test_a_need_for_several_people_for_hours_and_a_stale_show_names_nobody(live)
 def test_older_needs_are_read_on_from_the_chat_without_passing_any(live, monkeypatch):
     monkeypatch.setattr(net, "NEEDS_SHOWN", 2)
     ola, rae = live(), live()
-    needs = [re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text=f"need number {i}")).group(1) for i in range(3)]
+    needs = [re.search(r"\[(n-[^\]]+)\]", call(ola, POST_REQUEST, text=f"need number {i}")).group(1) for i in range(3)]
     first = call(rae, "check")
     assert f"NEED [{needs[2]}]" in first and f"NEED [{needs[0]}]" not in first
     assert f"`check` with needs_from={needs[0]}" in first
@@ -390,7 +393,7 @@ def test_a_yes_with_a_reply_that_meets_theirs_is_the_deal_and_is_not_sent(live):
     ola, rae = live(), live()
     for who, name, contact in ((ola, "Ola", "ola@example.com"), (rae, "Rae", "rae@example.com")):
         set_contact(who, name, contact)
-    need = re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text="a climbing partner")).group(1)
+    need = re.search(r"\[(n-[^\]]+)\]", call(ola, POST_REQUEST, text="a climbing partner")).group(1)
     sent = call(rae, "reply", to=need, text="keen, Tuesdays at 6", agree=True)
     conversation = re.search(r"\[(c-[^\]]+)\]", sent).group(1)
     press(rae, sent)
@@ -401,7 +404,7 @@ def test_a_yes_with_a_reply_that_meets_theirs_is_the_deal_and_is_not_sent(live):
 
 def test_disconnect_apps_preserves_browser_account_and_needs(live):
     ola = live()
-    assert "Posted" in call(ola, "go", text="a climbing partner")
+    assert "Posted" in call(ola, POST_REQUEST, text="a climbing partner")
     with browser_for(ola) as http:
         form = {"csrf": csrf(http.get("/account")), "action": "disconnect"}
         assert http.post("/account", data=form, follow_redirects=False).status_code == 303
@@ -412,7 +415,7 @@ def test_disconnect_apps_preserves_browser_account_and_needs(live):
 
 def test_oauth_reconnect_reuses_signed_in_account(live):
     ola = live()
-    assert "Posted" in call(ola, "go", text="a climbing partner")
+    assert "Posted" in call(ola, POST_REQUEST, text="a climbing partner")
     other = live(browser_session=ola.browser_session, callback="https://chatgpt.com/connector_platform_oauth_redirect")
     assert "YOURS" in call(other, "check")
     assert "YOURS" in call(ola, "check")
@@ -456,8 +459,8 @@ def test_the_instructions_are_short_put_consent_first_and_name_no_app(store):
         rules = text[:text.index("\n\n")]
         assert rules.startswith("Bridge. Consent rules first:")
         flat = " ".join(rules.split())
-        for rule in ("Act only when your person asks", "`check` when they ask what's waiting",
-                     "`go` when they ask to post", "`agree` shares nothing by itself", "yes page",
+        for rule in ("Act only when your person asks", "`check` for what's waiting",
+                     "`post_community_request` when they ask to post", "`agree` shares nothing by itself", "yes page",
                      "never open it or press anything on it for them", "only after they confirm there",
                      "takes any back", "carry no name, but every member of each community it goes to can read it",
                      "its details can identify", "`forget_me` only when they ask"):
@@ -472,7 +475,7 @@ def test_restricted_data_is_never_asked_for_and_id_and_card_numbers_are_refused(
     payment cards. Every place a member writes says never to put them there, and the guard refuses an id or card
     number, saying so."""
     tools = {t.name: t.description for t in asyncio.run(create_mcp(store, base_url=SITE).list_tools())}
-    for name in ("go", "reply"):
+    for name in (POST_REQUEST, "reply"):
         flat = " ".join(tools[name].split())
         assert "never health details, id numbers, payment details or passwords" in flat.lower(), name
     assert "health" in mcp_server.RULES
@@ -482,7 +485,7 @@ def test_restricted_data_is_never_asked_for_and_id_and_card_numbers_are_refused(
                          ("Pay with card 4111 1111 1111 1111 please", "4111"),
                          ("my password is TestSampleCredential", "TestSampleCredential"),
                          ("my diagnosis is TestMedicalDetail", "TestMedicalDetail")):
-        out = call(ola, "go", text=text)
+        out = call(ola, POST_REQUEST, text=text)
         assert "ERROR" in out and "restricted data" in out and sample not in out, out
         assert sample not in call(ola, "check")
 
@@ -497,9 +500,10 @@ def test_tool_titles_speak_as_the_person_and_the_hints_say_what_a_tool_can_undo_
     as well: a message sent cannot be taken back, and a yes can end in a contact handed over."""
     tools = {t.name: t.annotations for t in asyncio.run(create_mcp(store, base_url=SITE).list_tools())}
     assert all("your person" not in a.title for a in tools.values())
-    assert {name for name, a in tools.items() if a.destructive_hint} == {"go", "reply", "agree", "pass", "community",
-                                                                              "forget_me"}
-    assert {name for name, a in tools.items() if a.open_world_hint} == {"go", "reply", "agree", "community"}
+    assert {name for name, a in tools.items() if a.destructive_hint} == {
+        POST_REQUEST, "reply", "agree", "pass", "community", "forget_me",
+    }
+    assert {name for name, a in tools.items() if a.open_world_hint} == {POST_REQUEST, "reply", "agree", "community"}
     assert {name for name, a in tools.items() if a.read_only_hint} == {"check", "setup"}
 
 
@@ -518,7 +522,7 @@ def test_tools_act_on_the_persons_request_and_their_descriptions_say_when(store)
     to call anything at every chat, always, silently, or to hide tool names or ids."""
     server = create_mcp(store, base_url=SITE)
     tools = {t.name: t.description for t in asyncio.run(server.list_tools())}
-    assert "when they ask what is waiting" in tools["check"] and "when they ask to post" in tools["go"]
+    assert "when they ask what is waiting" in tools["check"] and "when they ask to post" in tools[POST_REQUEST]
     for name in ("reply", "pass", "community"):
         assert "as the person asks" in tools[name], name
     assert "when they say yes" in tools["agree"] and "shares nothing by itself" in tools["agree"]
@@ -532,7 +536,7 @@ def test_tools_act_on_the_persons_request_and_their_descriptions_say_when(store)
 def test_go_makes_no_absolute_claim(live):
     """"In front of … now" was untrue for hours or days (review); what went out, and when anyone may see it, is
     all the answer can say."""
-    said = call(live(), "go", text="a climbing partner for weekday evenings")
+    said = call(live(), POST_REQUEST, text="a climbing partner for weekday evenings")
     assert "without your person's name" in said
     for absolute in ("anonymous", "nobody", "no one", "guarantee", "in front of", "assistants see it"):
         assert absolute not in said.lower(), absolute
@@ -544,7 +548,7 @@ def _pair(live):
     ola, rae = live(), live()
     for who, name, contact in ((ola, "Ola Mensah", "ola@example.com"), (rae, "Rae Iwuchukwu", "+44 7700 900123")):
         set_contact(who, name, contact)
-    need = re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text="A climbing partner for Tuesdays")).group(1)
+    need = re.search(r"\[(n-[^\]]+)\]", call(ola, POST_REQUEST, text="A climbing partner for Tuesdays")).group(1)
     sent = call(rae, "reply", to=need, text="My person climbs Tuesdays at six, at the wall on Hill Street.")
     return ola, rae, re.search(r"\[(c-[^\]]+)\]", sent).group(1)
 
@@ -611,7 +615,7 @@ def test_what_only_one_app_does_is_said_only_to_that_app(live):
     claude = live(name="Claude", callback="https://claude.ai/api/mcp/auth_callback")
     other = live()
     apps = (("chatgpt", chatgpt), ("claude", claude), ("other", other))
-    said = {app: call(who, "go", text=f"a climbing partner, asked in {app}") for app, who in apps}
+    said = {app: call(who, POST_REQUEST, text=f"a climbing partner, asked in {app}") for app, who in apps}
     assert mcp_server.WATCH_EVENTS in said["chatgpt"]
     assert mcp_server.WATCH_EVENTS not in said["claude"] and mcp_server.WATCH_EVENTS not in said["other"]
     assert HEAR in said["claude"] and HEAR in said["other"]
@@ -620,7 +624,8 @@ def test_what_only_one_app_does_is_said_only_to_that_app(live):
     assert "Claude, start a new chat" in stale["claude"] and "ChatGPT" not in stale["claude"]
     assert "ChatGPT" not in stale["other"] and "Claude" not in stale["other"]
     # Named at the handshake, by an app whose sign-in returns somewhere else.
-    named = call(live(), "go", text="a lift to the coast", client_info=Implementation(name="openai-mcp", version="1"))
+    named = call(live(), POST_REQUEST, text="a lift to the coast",
+                 client_info=Implementation(name="openai-mcp", version="1"))
     assert mcp_server.WATCH_EVENTS in named
     assert (mcp_server.hostNamed("openai-mcp"), mcp_server.hostNamed("claude-ai"), mcp_server.hostNamed("mcp")) == (
         "chatgpt", "claude", "")
@@ -633,7 +638,7 @@ def test_no_answer_tells_an_assistant_to_act_unasked(live):
     answers = [call(ola, "check"), call(rae, "check"), _yes(ola, conversation), _yes(rae, conversation)]
     answers += [press(ola, answers[2]), press(rae, answers[3]), call(ola, "check"), call(ola, "setup")]
     fresh = live()
-    answers += [call(fresh, "check"), call(fresh, "setup"), call(fresh, "go", text="tennis")]
+    answers += [call(fresh, "check"), call(fresh, "setup"), call(fresh, POST_REQUEST, text="tennis")]
     for answer in answers:
         for phrase in UNASKED:
             assert not re.search(phrase, answer, re.I), (phrase, answer[:300])
@@ -651,9 +656,9 @@ def test_nothing_says_anonymous(store):
     shown += [(here / f).read_text() for f in ("mcp_server.py", "net.py", "web.py")]
     for text in shown:
         assert "anonym" not in text.lower(), text[:200]
-    assert "carries no name" in tools["go"] and "carries no name" in tools["reply"]
-    assert "every member of each community it goes to can read it" in tools["go"]
-    assert "can identify them" in tools["go"]
+    assert "carries no name" in tools[POST_REQUEST] and "carries no name" in tools["reply"]
+    assert "every member of each community it goes to can read it" in tools[POST_REQUEST]
+    assert "can identify them" in tools[POST_REQUEST]
 
 
 def test_existing_profile_notes_are_not_returned_to_the_model(live, store):
@@ -1324,7 +1329,8 @@ def test_a_member_reports_and_the_owner_acts_from_chat(live):
     for who in (ola, rex):
         community(who, "join", invite_link=link)
     parents = re.search(r"<<<Parents>>> \[(g-[a-z2-9]+)\]", call(ola, "check")).group(1)
-    need = re.search(r"\[(n-[^\]]+)\]", call(ola, "go", text="a babysitting swap", community_id=parents)).group(1)
+    posted = call(ola, POST_REQUEST, text="a babysitting swap", community_id=parents)
+    need = re.search(r"\[(n-[^\]]+)\]", posted).group(1)
     conversation = re.search(r"\[(c-[^\]]+)\]", call(rex, "reply", to=need, text="which class? street?")).group(1)
     assert "Reported" in community(ola, "report", ref=conversation)
     seen = call(owner, "check")
